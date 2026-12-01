@@ -1,0 +1,3 @@
+- insert:
+    - id: context-memory
+      name: dsh-context-memory

@@ -1,0 +1,162 @@
+import { appendFileSync, lstatSync, readFileSync, realpathSync, truncateSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import type { EventLedger } from './event-ledger.ts';
+import type { LedgerEntry, SourceSpan } from './memory-contracts.ts';
+import { dataArray, dataText, integer, object, text } from './experiment-validation.ts';
+import { searchQueries } from './search.ts';
+
+interface ArchiveRow {
+  kind: 'event-v1'; sessionId: string; sourceSeq: number; eventId: string; label: string;
+  revision: number; status: 'active' | 'cancelled'; attributes: Record<string, string>;
+  evidence: Omit<SourceSpan, 'sessionId'>[]; archivedAt: string;
+}
+
+const seq = (value: unknown) => integer(value, 0, Number.MAX_SAFE_INTEGER);
+function parseRow(line: string): ArchiveRow {
+  const r = object(JSON.parse(line), ['kind', 'sessionId', 'sourceSeq', 'eventId', 'label', 'revision', 'status',
+    'attributes', 'evidence', 'archivedAt']);
+  if (r.kind !== 'event-v1' || (r.status !== 'active' && r.status !== 'cancelled')) throw Error('invalid archive event');
+  const archivedAt = text(r.archivedAt);
+  if (new Date(archivedAt).toISOString() !== archivedAt) throw Error('invalid archive timestamp');
+  const sourceSeq = seq(r.sourceSeq);
+  const evidence = dataArray(r.evidence, 1).map(value => {
+    const e = object(value, ['seq', 'blockIndex', 'start', 'end', 'quote']);
+    const quote = text(e.quote), start = seq(e.start), end = seq(e.end);
+    if (end - start !== quote.length) throw Error('invalid archive span');
+    return {seq: integer(e.seq, 0, sourceSeq), blockIndex: seq(e.blockIndex), start, end, quote};
+  });
+  if (!evidence.some(e => e.seq === sourceSeq)) throw Error('missing archive source quote');
+  const attributes = Object.fromEntries(Object.entries(object(r.attributes)).map(([key, value]) => [text(key), dataText(value, false)]));
+  if ((r.status === 'active') !== (Object.keys(attributes).length > 0)) throw Error('invalid archive attributes');
+  return {kind: r.kind, sessionId: text(r.sessionId), sourceSeq, eventId: text(r.eventId), label: text(r.label),
+    revision: integer(r.revision, 1, Number.MAX_SAFE_INTEGER), status: r.status, attributes, evidence, archivedAt};
+}
+
+type Projection = Map<string, ArchiveRow>;
+const keyFor = (row: ArchiveRow) => JSON.stringify([row.sessionId, row.eventId]);
+function project(rows: Projection, row: ArchiveRow) {
+  const key = keyFor(row), old = rows.get(key);
+  if (old) {
+    if (old.revision === row.revision) {
+      if (!isDeepStrictEqual({...old, archivedAt: row.archivedAt}, row)) throw Error('conflicting archive revision');
+      return;
+    }
+    const [earlier, later] = old.revision < row.revision ? [old, row] : [row, old];
+    if (earlier.status === 'cancelled' && later.status === 'active') throw Error('cancelled archive event cannot be revived');
+    if (row.revision < old.revision) return;
+    rows.delete(key); // Preserve append order when distinct events share a timestamp.
+  }
+  rows.set(key, row);
+}
+
+export class CrossSessionArchive {
+  private readonly path: string;
+  private cached?: {stamp: string; rows: Projection};
+  private writeFailed = false;
+  constructor(path: string) {
+    this.path = resolve(text(path));
+    this.stat();
+  }
+
+  private stat() {
+    const parent = dirname(this.path);
+    if (relative(parent, realpathSync.native(parent))) throw Error('归档目录不能经过符号链接。');
+    const stat = lstatSync(this.path, {bigint: true, throwIfNoEntry: false});
+    if (stat && (!stat.isFile() || stat.nlink !== 1n)) throw Error('归档必须是独立文件，不能使用链接。');
+    return stat;
+  }
+
+  private stamp(stat: ReturnType<CrossSessionArchive['stat']>) {
+    return stat ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('/') : 'missing';
+  }
+
+  private load(stat: ReturnType<CrossSessionArchive['stat']>): Projection {
+    const stamp = this.stamp(stat);
+    if (this.cached?.stamp === stamp) return this.cached.rows;
+    const rows: Projection = new Map();
+    if (stat?.size) {
+      const bytes = readFileSync(this.path);
+      if (bytes.at(-1) !== 10) throw Error('归档末行不完整。');
+      const lines = new TextDecoder('utf-8', {fatal: true}).decode(bytes.subarray(0, -1)).split('\n');
+      for (const [i, line] of lines.entries()) {
+        try { project(rows, parseRow(line)); }
+        catch { throw Error(`归档第 ${i + 1} 行无效。`); }
+      }
+    }
+    this.cached = {stamp, rows};
+    return rows;
+  }
+
+  record(ledger: EventLedger, entry: LedgerEntry): void {
+    const effect = entry.effect;
+    if (!effect || effect.kind === 'unchanged') return;
+    this.assertAvailable();
+    try { this.recordConfirmed(ledger, entry, effect); }
+    catch (error) {
+      // DSH has already committed its result. An older archived row can no longer be served as current.
+      this.writeFailed = true;
+      this.cached = undefined;
+      throw error;
+    }
+  }
+
+  private assertAvailable() {
+    if (this.writeFailed) throw Error('归档写入失败，已停止归档读写。请核对路径并用 /context-archive --clear 重置。');
+  }
+
+  private recordConfirmed(ledger: EventLedger, entry: LedgerEntry, effect: NonNullable<LedgerEntry['effect']>) {
+    const view = ledger.factView();
+    if (view.completeness.status !== 'complete') throw Error('归档原话已更改。');
+    const facts = view.facts.filter(f => f.eventId === effect.eventId);
+    if (!facts.some(f => f.recordRevision === entry.revision) || facts.some(f => f.recordRevision > entry.revision)) return;
+    const creation = ledger.history().find(e => e.effect?.kind === 'create' && e.effect.eventId === effect.eventId)?.effect;
+    if (creation?.kind !== 'create') throw Error('归档缺少事项来源。');
+    const spans = facts.flatMap(f => f.evidence).map(({seq, blockIndex, start, end, quote}) => ({seq, blockIndex, start, end, quote}));
+    const unique = new Map(spans.map(span => [JSON.stringify([span.seq, span.blockIndex, span.start, span.end]), span]));
+    const row: ArchiveRow = {kind: 'event-v1', sessionId: ledger.sessionId, sourceSeq: entry.sourceSeq, eventId: effect.eventId,
+      label: creation.label, revision: entry.revision, status: effect.kind === 'cancel' ? 'cancelled' : 'active',
+      attributes: Object.fromEntries(facts.filter(f => f.kind === 'attribute').map(f => [f.key, f.value])),
+      evidence: [...unique.values()], archivedAt: new Date().toISOString()};
+    const before = this.stat(), rows = this.load(before);
+    const old = rows.get(keyFor(row));
+    project(rows, row);
+    if (rows.get(keyFor(row)) === old) return;
+    const line = JSON.stringify(row) + '\n';
+    this.cached = undefined;
+    appendFileSync(this.path, line, {mode: 0o600});
+    const after = this.stat();
+    if (after && (!before || (before.dev === after.dev && before.ino === after.ino)) &&
+        after.size === (before?.size ?? 0n) + BigInt(Buffer.byteLength(line)))
+      this.cached = {stamp: this.stamp(after), rows};
+  }
+
+  search(currentSessionId: string, raw: unknown = {}) {
+    this.assertAvailable();
+    const args = object(raw, [], ['query', 'queries', 'status', 'limit', 'offset', 'includeCurrentSession']);
+    const normalize = (s: string) => s.normalize('NFKC').toLowerCase();
+    const wanted = searchQueries(args, false).map(normalize);
+    const status = Object.hasOwn(args, 'status') ? args.status : 'active';
+    if (status !== 'active' && status !== 'cancelled' && status !== 'all') throw Error('invalid archive status');
+    if ('includeCurrentSession' in args && typeof args.includeCurrentSession !== 'boolean') throw Error('boolean required');
+    const limit = 'limit' in args ? integer(args.limit, 1, 20) : 5;
+    const offset = 'offset' in args ? seq(args.offset) : 0;
+    const matches = [...this.load(this.stat()).values()].reverse().filter(row => {
+      if ((!args.includeCurrentSession && row.sessionId === currentSessionId) || (status !== 'all' && row.status !== status)) return false;
+      const terms = normalize([row.eventId, row.label, ...Object.values(row.attributes), ...row.evidence.map(e => e.quote)].join('\n'));
+      return !wanted.length || wanted.some(word => terms.includes(word));
+    }).sort((a, b) => b.archivedAt.localeCompare(a.archivedAt));
+    const items = matches.slice(offset, offset + limit).map(r => ({
+      sessionId: r.sessionId, eventId: r.eventId, label: r.label, revision: r.revision, status: r.status,
+      ...(r.status === 'active' && {attributes: {...r.attributes}}), evidence: r.evidence.map(({seq, quote}) => ({seq, quote})), archivedAt: r.archivedAt,
+    }));
+    const next = offset + items.length, hasMore = next < matches.length;
+    return {items, total: matches.length, hasMore, nextOffset: hasMore ? next : null};
+  }
+
+  clear(): void {
+    if (this.stat()) truncateSync(this.path, 0);
+    this.cached = undefined;
+    this.writeFailed = false;
+  }
+}
