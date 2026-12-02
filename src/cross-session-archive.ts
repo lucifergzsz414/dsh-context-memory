@@ -1,10 +1,12 @@
-import { appendFileSync, lstatSync, readFileSync, realpathSync, truncateSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, closeSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync,
+  renameSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { EventLedger } from './event-ledger.ts';
 import type { LedgerEntry, SourceSpan } from './memory-contracts.ts';
 import { dataArray, dataText, integer, object, text } from './experiment-validation.ts';
-import { searchQueries } from './search.ts';
+import { extractFeatures, scoreDocuments, searchQueries } from './search.ts';
 
 interface ArchiveRow {
   kind: 'event-v1'; sessionId: string; sourceSeq: number; eventId: string; label: string;
@@ -34,7 +36,7 @@ function parseRow(line: string): ArchiveRow {
 }
 
 type Projection = Map<string, ArchiveRow>;
-const keyFor = (row: ArchiveRow) => JSON.stringify([row.sessionId, row.eventId]);
+const keyFor = (row: Pick<ArchiveRow, 'sessionId' | 'eventId'>) => JSON.stringify([row.sessionId, row.eventId]);
 function project(rows: Projection, row: ArchiveRow) {
   const key = keyFor(row), old = rows.get(key);
   if (old) {
@@ -71,28 +73,89 @@ export class CrossSessionArchive {
     return stat ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('/') : 'missing';
   }
 
-  private load(stat: ReturnType<CrossSessionArchive['stat']>): Projection {
-    const stamp = this.stamp(stat);
-    if (this.cached?.stamp === stamp) return this.cached.rows;
+  private read(stat: ReturnType<CrossSessionArchive['stat']>) {
     const rows: Projection = new Map();
+    let beforeRows = 0;
     if (stat?.size) {
       const bytes = readFileSync(this.path);
       if (bytes.at(-1) !== 10) throw Error('归档末行不完整。');
       const lines = new TextDecoder('utf-8', {fatal: true}).decode(bytes.subarray(0, -1)).split('\n');
+      beforeRows = lines.length;
       for (const [i, line] of lines.entries()) {
         try { project(rows, parseRow(line)); }
         catch { throw Error(`归档第 ${i + 1} 行无效。`); }
       }
     }
-    this.cached = {stamp, rows};
-    return rows;
+    return {rows, beforeRows};
+  }
+
+  private load(stat: ReturnType<CrossSessionArchive['stat']>): Projection {
+    const stamp = this.stamp(stat);
+    if (this.cached?.stamp !== stamp) this.cached = {stamp, rows: this.read(stat).rows};
+    return this.cached.rows;
+  }
+
+  // Every writer takes the same lock so a rewrite cannot discard a concurrent append.
+  private withWriteLock<T>(action: () => T): T {
+    this.stat();
+    const lock = this.path + '.lock';
+    const deadline = Date.now() + 5000;
+    const wait = new Int32Array(new SharedArrayBuffer(4));
+    let fd: number;
+    for (;;) {
+      try { fd = openSync(lock, 'wx', 0o600); break; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        if (Date.now() >= deadline) throw Error('归档写锁被占用，请确认其他写入进程已退出。');
+        Atomics.wait(wait, 0, 0, 25);
+      }
+    }
+    try { return action(); }
+    finally { closeSync(fd); unlinkSync(lock); }
+  }
+
+  private replace(before: ReturnType<CrossSessionArchive['stat']>, rows: Projection) {
+    const temp = this.path + '.' + randomUUID() + '.tmp';
+    const fd = openSync(temp, 'wx', 0o600);
+    try {
+      try {
+        for (const row of rows.values()) writeFileSync(fd, JSON.stringify(row) + '\n');
+        fsyncSync(fd);
+      } finally { closeSync(fd); }
+      if (this.stamp(this.stat()) !== this.stamp(before)) throw Error('归档已更改，请重新执行命令。');
+      renameSync(temp, this.path);
+      this.cached = undefined;
+    } catch (error) {
+      unlinkSync(temp);
+      throw error;
+    }
+  }
+
+  compact() {
+    this.assertAvailable();
+    return this.withWriteLock(() => {
+      const before = this.stat(), {rows, beforeRows} = this.read(before);
+      if (before) this.replace(before, rows);
+      return {beforeRows, afterRows: rows.size};
+    });
+  }
+
+  remove(sessionId: string, eventId: string) {
+    const key = keyFor({sessionId: text(sessionId), eventId: text(eventId)});
+    this.assertAvailable();
+    return this.withWriteLock(() => {
+      const before = this.stat(), {rows} = this.read(before);
+      const removed = rows.delete(key);
+      if (removed) this.replace(before, rows);
+      return {removed, remaining: rows.size};
+    });
   }
 
   record(ledger: EventLedger, entry: LedgerEntry): void {
     const effect = entry.effect;
     if (!effect || effect.kind === 'unchanged') return;
     this.assertAvailable();
-    try { this.recordConfirmed(ledger, entry, effect); }
+    try { this.withWriteLock(() => this.recordConfirmed(ledger, entry, effect)); }
     catch (error) {
       // DSH has already committed its result. An older archived row can no longer be served as current.
       this.writeFailed = true;
@@ -134,18 +197,22 @@ export class CrossSessionArchive {
   search(currentSessionId: string, raw: unknown = {}) {
     this.assertAvailable();
     const args = object(raw, [], ['query', 'queries', 'status', 'limit', 'offset', 'includeCurrentSession']);
-    const normalize = (s: string) => s.normalize('NFKC').toLowerCase();
-    const wanted = searchQueries(args, false).map(normalize);
+    const queries = searchQueries(args, false);
     const status = Object.hasOwn(args, 'status') ? args.status : 'active';
     if (status !== 'active' && status !== 'cancelled' && status !== 'all') throw Error('invalid archive status');
     if ('includeCurrentSession' in args && typeof args.includeCurrentSession !== 'boolean') throw Error('boolean required');
     const limit = 'limit' in args ? integer(args.limit, 1, 20) : 5;
     const offset = 'offset' in args ? seq(args.offset) : 0;
-    const matches = [...this.load(this.stat()).values()].reverse().filter(row => {
-      if ((!args.includeCurrentSession && row.sessionId === currentSessionId) || (status !== 'all' && row.status !== status)) return false;
-      const terms = normalize([row.eventId, row.label, ...Object.values(row.attributes), ...row.evidence.map(e => e.quote)].join('\n'));
-      return !wanted.length || wanted.some(word => terms.includes(word));
-    }).sort((a, b) => b.archivedAt.localeCompare(a.archivedAt));
+    const candidates = [...this.load(this.stat()).values()].reverse().filter(row =>
+      (args.includeCurrentSession || row.sessionId !== currentSessionId) && (status === 'all' || row.status === status));
+    let matches = candidates.sort((a, b) => b.archivedAt.localeCompare(a.archivedAt));
+    if (queries.length) {
+      const documents = candidates.map(row => extractFeatures(
+        [row.eventId, row.label, ...Object.values(row.attributes), ...row.evidence.map(e => e.quote)].join('\n'), true));
+      // Stable sorting preserves timestamp/append order for equally relevant rows.
+      matches = scoreDocuments(documents, [...extractFeatures(queries.join('\n'))])
+        .sort((a, b) => b.score - a.score).map(match => candidates[match.index]!);
+    }
     const items = matches.slice(offset, offset + limit).map(r => ({
       sessionId: r.sessionId, eventId: r.eventId, label: r.label, revision: r.revision, status: r.status,
       ...(r.status === 'active' && {attributes: {...r.attributes}}), evidence: r.evidence.map(({seq, quote}) => ({seq, quote})), archivedAt: r.archivedAt,
@@ -155,8 +222,10 @@ export class CrossSessionArchive {
   }
 
   clear(): void {
-    if (this.stat()) truncateSync(this.path, 0);
-    this.cached = undefined;
-    this.writeFailed = false;
+    this.withWriteLock(() => {
+      if (this.stat()) truncateSync(this.path, 0);
+      this.cached = undefined;
+      this.writeFailed = false;
+    });
   }
 }

@@ -13,6 +13,7 @@ import { registerFactContext, registerToolGuidance } from './plugin-prompt.ts';
 
 export const name = 'context-memory';
 const PAGE_SIZE = 20;
+const ARCHIVE_HINT = '关键词 | --all | --compact | --remove <sessionId> <eventId> | --clear';
 const EMPTY_FACT_VIEW: FactView = {
   ledgerRevision: 0, mode: 'current', facts: [], completeness: {status: 'complete', scope: 'registered_sources'},
 };
@@ -84,8 +85,8 @@ function registerCommands(ctx: Context, ledgers: SessionLedger, archive?: CrossS
     },
   }), 'context-events command');
   ctx.effect(() => ctx.commands.register({
-    name: 'context-archive', description: '只读查询其他会话的已确认事项，或显式清空本地归档',
-    input: {hint: '关键词、--all 或 --clear'},
+    name: 'context-archive', description: '查询跨会话事项，压缩旧修订、删除指定事项或清空归档',
+    input: {hint: ARCHIVE_HINT},
     handler: ({agent, rawInput}) => {
       if (!archive) return {kind: 'success', text: '跨会话归档未启用，请配置 archivePath。'};
       const input = rawInput.trim();
@@ -93,7 +94,19 @@ function registerCommands(ctx: Context, ledgers: SessionLedger, archive?: CrossS
         archive.clear();
         return success({cleared: true});
       }
-      return success(archive.search(agent.session.id, input === '--all' ? {status: 'all'} : input ? {query: input} : {}));
+      if (input === '--compact') return success({compacted: true, ...archive.compact()});
+      if (input === '--all') return success(archive.search(agent.session.id, {status: 'all'}));
+      if (input.startsWith('--')) {
+        const ids = /^--remove\s+("(?:\\.|[^"\\])*"|[^\s"]+)\s+("(?:\\.|[^"\\])*"|[^\s"]+)$/u.exec(input);
+        if (ids) {
+          let parts: string[];
+          try { parts = ids.slice(1).map(id => id.startsWith('"') ? JSON.parse(id) as string : id); }
+          catch { return {kind: 'error', text: '用法：/context-archive --remove <sessionId> <eventId>，带空格的 ID 请使用 JSON 双引号。'}; }
+          if (parts[0]!.trim() && parts[1]!.trim()) return success(archive.remove(parts[0]!, parts[1]!));
+        }
+        return {kind: 'error', text: `用法：/context-archive [${ARCHIVE_HINT}]`};
+      }
+      return success(archive.search(agent.session.id, input ? {query: input} : {}));
     },
   }), 'context-archive command');
 }

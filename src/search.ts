@@ -16,7 +16,7 @@ export function searchQueries(args: {query?: unknown; queries?: unknown}, requir
 }
 
 // Normalization is for matching only. Returned evidence always uses the native event.
-function features(text: string, document = false): Set<string> {
+export function extractFeatures(text: string, document = false): Set<string> {
   const normalized = text.normalize('NFKC').toLowerCase().replace(/(\p{Script=Han}+)/gu, ' $1 ');
   const result = new Set<string>();
   for (const token of normalized.match(/[\p{L}\p{N}]+/gu) ?? []) {
@@ -29,10 +29,23 @@ function features(text: string, document = false): Set<string> {
   return result;
 }
 
+export function scoreDocuments(documents: Set<string>[], wanted: string[]) {
+  const weights = new Map(wanted.map(term => {
+    const frequency = documents.filter(doc => doc.has(term)).length;
+    return [term, Math.log(1 + (documents.length - frequency + 0.5) / (frequency + 0.5))];
+  }));
+  return documents.flatMap((doc, index) => {
+    const matchedFeatures = wanted.filter(term => doc.has(term));
+    if (!matchedFeatures.length) return [];
+    const score = matchedFeatures.reduce((sum, term) => sum + weights.get(term)!, 0);
+    return [{index, score, matchedFeatures}];
+  });
+}
+
 export function searchOriginals(session: Session, question: string | readonly string[], snapshotSeq: number, offset: number,
   include?: (event: DialogueEvent) => boolean, order: 'relevance' | 'recent' = 'relevance') {
   const queries = typeof question === 'string' ? [question] : question;
-  const wanted = [...new Set(queries.flatMap(query => [...features(query)]))];
+  const wanted = [...extractFeatures(queries.join('\n'))];
   if (!wanted.length) return {error: USAGE};
 
   const snapshot = dialogueSnapshot(session, snapshotSeq);
@@ -45,23 +58,15 @@ export function searchOriginals(session: Session, question: string | readonly st
     for (const block of message.content) {
       if (block.type !== 'text') { skippedNonTextBlocks++; continue; }
       scannedTextCharacters += block.text.length;
-      for (const term of features(block.text, true)) terms.add(term);
+      for (const term of extractFeatures(block.text, true)) terms.add(term);
     }
     return terms;
   });
-  const frequencies = new Map<string, number>();
-  for (const term of wanted) frequencies.set(term, documents.filter(doc => doc.has(term)).length);
-  const candidates = documents.flatMap((doc, index) => {
-    const matchedFeatures = wanted.filter(term => doc.has(term));
-    if (matchedFeatures.length === 0) return [];
-    const score = matchedFeatures.reduce((sum, term) => {
-      const frequency = frequencies.get(term)!;
-      return sum + Math.log(1 + (documents.length - frequency + 0.5) / (frequency + 0.5));
-    }, 0);
+  const candidates = scoreDocuments(documents, wanted).map(({index, score, matchedFeatures}) => {
     // Neighbors are context, not a claim of coreference or current factual authority.
     const contextSeqs = dialogue.slice(Math.max(0, index - 1), index + 2)
       .filter(event => event.seq !== dialogue[index]!.seq).map(event => event.seq);
-    return [{ seq: dialogue[index]!.seq, score, matchedFeatures, contextSeqs }];
+    return { seq: dialogue[index]!.seq, score, matchedFeatures, contextSeqs };
   }).sort((a, b) => order === 'recent' ? b.seq - a.seq : b.score - a.score || b.seq - a.seq);
   if (offset > candidates.length) return {error: '偏移超过当前快照候选范围；请从第一页重新查询。'};
   const page = candidates.slice(offset, offset + PAGE_SIZE);

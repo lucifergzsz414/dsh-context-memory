@@ -293,6 +293,46 @@ test('native tools drive a quoted event lifecycle and synchronize prompt facts w
   assert.deepEqual(await summary(ctx, agent), retired);
 });
 
+test('prompt facts retain all active and pending items and only the five most recent cancellations', async t => {
+  const {ctx, tools} = await host(t);
+  const agent = agentFor(ctx.sessions.create(SessionId('fictional-bounded-facts')));
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i'];
+  const revisions = new Map<string, number>();
+  for (const id of ids) {
+    const created = await create(tools, agent, id, '灯会' + id, '周二', '蓝桥');
+    revisions.set(id, created.events.find(event => event.eventId === id)!.revision);
+  }
+
+  const cancelOrder = ['d', 'b', 'g', 'a', 'f', 'c', 'e'];
+  for (const id of cancelOrder) {
+    await update(tools, agent, say(agent.session, '虚构：取消灯会' + id + '。'),
+      {kind: 'cancel', eventId: id, expectedRevision: revisions.get(id)});
+  }
+  const candidates = ['h', 'i'].map(eventId => ({eventId, expectedRevision: revisions.get(eventId)}));
+  const full = await update(tools, agent, say(agent.session, '虚构：其中一场改到周五。'), {
+    kind: 'ambiguous', candidates, intent: {kind: 'set', changes: {when: '周五'}}, question: '是哪场灯会？',
+  });
+  assert.equal(full.events.length, 9);
+  assert.equal(full.pending.length, 1);
+  assert.deepEqual(full.pending[0]?.candidates, candidates);
+
+  const injected = await summary(ctx, agent);
+  assert.ok(injected);
+  assert.deepEqual(injected.events.filter(e => e.status === 'active'), full.events.filter(e => e.status === 'active'));
+  assert.deepEqual(injected.events.filter(e => e.status === 'active').map(e => e.eventId), ['h', 'i']);
+  assert.deepEqual(injected.events.filter(e => e.status === 'cancelled').map(e => e.eventId), cancelOrder.slice(-5));
+  assert.deepEqual(injected.pending, full.pending);
+
+  const view = await eventView(ctx, agent);
+  assert.deepEqual(view.factView.facts.filter(f => f.kind === 'status' && f.value === 'cancelled')
+    .map(f => f.eventId), cancelOrder);
+  assert.deepEqual(view.pending.map(p => p.id), full.pending.map(p => p.pendingId));
+  const retired = full.events.find(e => e.eventId === 'd')!;
+  await assert.rejects(update(tools, agent, say(agent.session, '虚构：灯会d又改到周日。'),
+    {kind: 'set', eventId: 'd', expectedRevision: retired.revision, changes: {when: '周日'}}), /cancelled|取消/i);
+  assert.deepEqual(await eventView(ctx, agent), view);
+});
+
 test('update requires a unique current user quotation and rejects legacy coordinates and future evidence', async t => {
   const {ctx, tools} = await host(t);
   const agent = agentFor(ctx.sessions.create(SessionId('fictional-plugin-quotes')));

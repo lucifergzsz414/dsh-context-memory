@@ -27,7 +27,7 @@ export function registerFactContext(ctx: Context, ledgers: SessionLedger): void 
       const session = agent?.session;
       const ledger = session && ledgers.peekLedger(session);
       if (!ledger) return '';
-      const summary = summarizeEvents(ledger);
+      const summary = summarizeEvents(ledger, {maxCancelled: 5});
       if (!summary.events.length && !summary.pending.length) return '';
       // The native renderer interprets double opening braces as variables. Keep the JSON text literal.
       return JSON.stringify(summary).replace(/\{(?=\{)/gu, '\\u007b');

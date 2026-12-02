@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync,
+  statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { setImmediate as tick } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
@@ -131,13 +133,93 @@ test('default plugin keeps single-session registrations and gives an explicit ar
   assert.ok(guide.text.endsWith('只记录原话明确陈述的属性，不声称已执行工具未做的提醒或外部动作。按原话核对事实视图。'));
 });
 
+test('archive ranks partial Chinese bigram matches by IDF, then by the latest timestamp', () => {
+  const path = tempArchive(), archive = new CrossSessionArchive(path);
+  const rows = ['木版拓印课', '制版课程', '排版课程', '刻版课程'].map((label, i) => ({
+    kind: 'event-v1', sessionId: 'fictional-s', sourceSeq: i, eventId: 'item-' + i, label,
+    revision: i + 1, status: 'active', attributes: {place: '青廊'},
+    evidence: [{seq: i, blockIndex: 0, start: 0, end: 2, quote: '周五'}],
+    archivedAt: new Date(i * 1000).toISOString(),
+  }));
+  writeFileSync(path, rows.map(row => JSON.stringify(row) + '\n').join(''));
+  const hits = archive.search('other', {query: '木版课', limit: 2});
+  assert.deepEqual(hits.items.map(row => row.eventId), ['item-0', 'item-3']);
+  assert.equal(hits.total, 4);
+  assert.equal(hits.nextOffset, 2);
+  assert.deepEqual(archive.search('other', {queries: ['木版课', '木版课'], offset: 2}).items.map(r => r.eventId), ['item-2', 'item-1']);
+  for (const query of ['青廊', '周五', 'item']) assert.equal(archive.search('other', {query}).total, 4);
+  assert.equal(archive.search('other', {query: '!!!'}).total, 0);
+  assert.equal(archive.search('other').items[0]?.eventId, 'item-3');
+});
+
+test('slash compaction and single removal preserve revision order, evidence and session isolation', async t => {
+  const path = tempArchive(), h = await host(t, path), reader = new CrossSessionArchive(path);
+  const a = h.ctx.sessions.create(SessionId('fictional-a')), b = h.ctx.sessions.create(SessionId('fictional-b'));
+  const other = h.ctx.sessions.create(SessionId('fictional-reader'));
+  const create = (place: string, eventId = 'lamp'): EventDecision => ({kind: 'create', eventId, label: '花灯', attributes: {place}});
+  await h.write(a, '虚构：花灯在东室。', create('东室'));
+  await h.write(b, '虚构：花灯在西室。', create('西室'));
+  await h.write(a, '虚构：花灯取消。', {kind: 'cancel', eventId: 'lamp', expectedRevision: 1});
+  const all = reader.search(other.id, {status: 'all'});
+  const lines = () => readFileSync(path, 'utf8').trimEnd().split('\n');
+  const before = lines();
+  appendFileSync(path, before[0] + '\n'); // stale active revision after its cancellation
+  const run = async (arg: string) => JSON.parse(await h.command(other, '/context-archive ' + arg));
+  assert.deepEqual(await run('--compact'), {compacted: true, beforeRows: 4, afterRows: 2});
+  assert.deepEqual(lines(), before.slice(1));
+  assert.deepEqual(reader.search(other.id, {status: 'all'}), all);
+  assert.deepEqual(await run('--remove fictional-a lamp'), {removed: true, remaining: 1});
+  assert.deepEqual(lines(), [before[1]]);
+  assert.deepEqual(reader.search(other.id, {status: 'all'}).items, all.items.filter(row => row.sessionId === b.id));
+  const unchanged = statSync(path, {bigint: true});
+  assert.deepEqual(await run('--remove fictional-a lamp'), {removed: false, remaining: 1});
+  const agent = {session: other} as Parameters<Commands['execute']>[0];
+  for (const args of ['--xxx', '--remove', '--remove fictional-b', '--remove fictional-b lamp extra', '--clear now', '--all extra',
+    '--compact now', '--remove fictional-b "lamp', '--remove fictional-b "bad\\escape"', '--remove fictional-b ""']) {
+    const res = await h.ctx.commands.execute(agent, '/context-archive ' + args, [], new AbortController().signal);
+    assert.equal(res?.result.kind, 'error');
+    assert.match(res.result.text!, /用法.*--remove/);
+  }
+  assert.equal(statSync(path, {bigint: true}).ino, unchanged.ino);
+  assert.equal(statSync(path, {bigint: true}).mtimeNs, unchanged.mtimeNs);
+  assert.throws(() => reader.remove(' ', 'lamp'));
+  assert.throws(() => reader.remove(b.id, ''));
+  const spaced = h.ctx.sessions.create(SessionId('fictional other'));
+  const eventId = 'wood "class"';
+  await h.write(spaced, '虚构：花灯在南室。', create('南室', eventId));
+  assert.deepEqual(await run('--remove ' + JSON.stringify(spaced.id) + ' ' + JSON.stringify(eventId)), {removed: true, remaining: 1});
+  assert.deepEqual(reader.search(other.id).items.map(row => row.sessionId), [b.id]);
+  assert.deepEqual(await run('--remove fictional-b lamp'), {removed: true, remaining: 0});
+  assert.equal(readFileSync(path, 'utf8'), '');
+});
+
+test('failed sync leaves the original archive intact and cleans temporary and lock files', t => {
+  const path = tempArchive(), archive = new CrossSessionArchive(path);
+  writeFileSync(path, '');
+  const files = readdirSync(dirname(path)), inode = statSync(path, {bigint: true}).ino;
+  const fault = t.mock.method(fs, 'fsyncSync', () => { throw Error('synthetic sync failure'); });
+  syncBuiltinESMExports();
+  try { assert.throws(() => archive.compact(), /synthetic sync failure/); }
+  finally { fault.mock.restore(); syncBuiltinESMExports(); }
+  assert.deepEqual(readdirSync(dirname(path)), files);
+  assert.equal(statSync(path, {bigint: true}).ino, inode);
+  assert.equal(readFileSync(path, 'utf8'), '');
+  assert.deepEqual(archive.compact(), {beforeRows: 0, afterRows: 0});
+});
+
 test('malformed JSONL and symlinked paths fail closed, also after a successful query', () => {
   const path = tempArchive(), archive = new CrossSessionArchive(path);
   assert.equal(archive.search('fictional').total, 0);
   for (const data of ['garbled\n', '{}\n', '{"truncated":', Buffer.from([0xff, 0x0a])]) {
     writeFileSync(path, data);
     assert.throws(() => archive.search('fictional'));
+    assert.throws(() => archive.compact());
+    assert.throws(() => archive.remove('fictional', 'x'));
+    assert.deepEqual(readFileSync(path), Buffer.from(data));
   }
+  linkSync(path, path + '.hardlink');
+  assert.throws(() => archive.compact(), /链接/);
+  assert.throws(() => archive.remove('fictional', 'x'), /链接/);
   const target = join(dirname(path), 'isolated-target');
   mkdirSync(target);
   const alias = target + '-alias';
@@ -163,6 +245,8 @@ test('failed archive publication cannot serve the last active row after a confir
   symlinkSync(linkTarget, path, 'junction');
   assert.throws(() => archive.record(ledger, cancel), /链接/);
   assert.throws(() => archive.clear(), /链接/);
+  assert.throws(() => archive.compact(), /停止归档读写/);
+  assert.throws(() => archive.remove(s.id, 'x'), /停止归档读写/);
   renameSync(path, path + '.alias');
   renameSync(path + '.saved', path);
   assert.throws(() => archive.search('other'), /停止归档读写/);

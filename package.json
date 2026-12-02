@@ -1,6 +1,6 @@
 {
   "name": "@lucifergzsz/dsh-context-memory",
-  "version": "0.1.0-rc.1",
+  "version": "0.1.0-rc.2",
   "description": "Native DSH event memory and long-conversation history search with verbatim source evidence.",
   "license": "MIT",
   "publishConfig": {
@@ -16,7 +16,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/lucifergzsz414/dsh-context-memory.git"
+    "url": "git+https://github.com/lucifergzsz414/dsh-context-memory.git"
   },
   "homepage": "https://github.com/lucifergzsz414/dsh-context-memory#readme",
   "bugs": {

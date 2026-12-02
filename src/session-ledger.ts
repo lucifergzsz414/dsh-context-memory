@@ -138,8 +138,15 @@ interface EventSummary {
   sourceSeqs: number[];
 }
 
+function isCancelledStatus(fact: FactRecord): boolean {
+  return fact.kind === 'status' && fact.value === 'cancelled';
+}
+
 /** Project the model-facing summary from admissible current facts and pending decisions. */
-export function summarizeEvents(ledger: EventLedger) {
+export function summarizeEvents(ledger: EventLedger, {maxCancelled}: {maxCancelled?: number} = {}) {
+  if (maxCancelled !== undefined && (!Number.isInteger(maxCancelled) || maxCancelled < 0)) {
+    throw new RangeError('maxCancelled must be a non-negative integer');
+  }
   const {facts} = ledger.factView('current');
   const pending = ledger.pending().map(({id, candidates, intent, question}) => ({pendingId: id, candidates, intent, question}));
   const events: EventSummary[] = [];
@@ -151,13 +158,19 @@ export function summarizeEvents(ledger: EventLedger) {
   }
 
   const grouped = new Map<string, FactRecord[]>();
+  // Current facts retain ledger revision order, so earlier cancellation records are the first to skip.
+  let cancelledToSkip = maxCancelled === undefined ? 0 : facts.filter(isCancelledStatus).length - maxCancelled;
   for (const fact of facts) {
+    if (cancelledToSkip > 0 && isCancelledStatus(fact)) {
+      cancelledToSkip--;
+      continue;
+    }
     const records = grouped.get(fact.eventId);
     if (records) records.push(fact);
     else grouped.set(fact.eventId, [fact]);
   }
   for (const [eventId, records] of grouped) {
-    const status = records.some(fact => fact.kind === 'status' && fact.value === 'cancelled') ? 'cancelled' : 'active';
+    const status = records.some(isCancelledStatus) ? 'cancelled' : 'active';
     const revision = records.reduce((latest, fact) => Math.max(latest, fact.recordRevision), 0);
     const sourceSeqs = [...new Set(records.flatMap(fact => fact.evidence.map(span => span.seq)))].sort((a, b) => a - b);
     const attributes = status === 'active' ? {
