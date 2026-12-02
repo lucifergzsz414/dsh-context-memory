@@ -1,8 +1,11 @@
 {
-  "name": "dsh-context-memory",
+  "name": "@lucifergzsz/dsh-context-memory",
   "version": "0.1.0-rc.1",
   "description": "Native DSH event memory and long-conversation history search with verbatim source evidence.",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "keywords": [
     "dsh",
     "deepseek-harness",

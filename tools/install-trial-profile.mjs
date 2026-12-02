@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 
 const project = resolve(import.meta.dirname, '..');
-const plugin = 'dsh-context-memory';
+const plugin = '@lucifergzsz/dsh-context-memory';
 
 function checkDirectoryPath(path) {
   const parent = dirname(path);

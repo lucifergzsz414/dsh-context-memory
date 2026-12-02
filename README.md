@@ -1,4 +1,4 @@
-# dsh-context-memory
+# @lucifergzsz/dsh-context-memory
 
 DSH 原生长对话事件记忆与原话回查插件。用户改期时，模型可以查回原话，更新有逐字引文支持的事项；若“那一场”对应多个事项，先保留候选并追问，待用户澄清后只修改选中的一项。已取消事项不能隐式恢复。
 
@@ -6,21 +6,25 @@ DSH 原生长对话事件记忆与原话回查插件。用户改期时，模型�
 
 ## 在 DSH 中启用
 
-需要 Node.js 24 或更新版本和已安装的 DSH。在目标 profile 目录内安装本地预发包，将示例中的相对路径换为实际包的位置。
+需要 Node.js 24 或更新版本和已安装的 DSH。在目标 profile 目录内安装 npm 预览包：
 
 ```sh
-npm install ./dsh-context-memory-0.1.0-rc.1.tgz
+npm install @lucifergzsz/dsh-context-memory@0.1.0-rc.1
 ```
 
-该版本在 npm 注册表发布后，也可在 profile 目录使用 `npm install dsh-context-memory@0.1.0-rc.1`。
+也可从 GitHub Release 下载本地预发包并安装（将示例路径换为实际包的位置）：
 
-将 `dsh-context-memory` 追加到该 profile 的 `package.json` 中的 `dsh.profile.bundles`。已有 bundle 继续保留。使用 Web 界面的 profile 示例：
+```sh
+npm install ./lucifergzsz-dsh-context-memory-0.1.0-rc.1.tgz
+```
+
+将 `@lucifergzsz/dsh-context-memory` 追加到该 profile 的 `package.json` 中的 `dsh.profile.bundles`。已有 bundle 继续保留。使用 Web 界面的 profile 示例：
 
 ```json
 {
   "dsh": {
     "profile": {
-      "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "dsh-context-memory"]
+      "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "@lucifergzsz/dsh-context-memory"]
     }
   }
 }

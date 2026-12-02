@@ -46,16 +46,16 @@ test('trial apply installs a local bundle with an isolated archive, and refuses 
   const profile = join(target, 'profiles/trial-7');
   const read = (path: string) => readFileSync(join(profile, path), 'utf8');
   assert.deepEqual(JSON.parse(read('package.json')).dsh.profile.bundles, [
-    '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-context-memory',
+    '@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '@lucifergzsz/dsh-context-memory',
   ]);
   type Patch = {id: string; config: Record<string, string>};
   const config = new Map((JSON.parse(read('cordis.patch.yml')) as Patch[]).map(p => [p.id, p.config]));
   assert.equal(config.get('context-memory')?.archivePath, join(profile, 'context-memory-archive.jsonl'));
   assert.equal(config.get('session-persistence-jsonl')?.root, join(profile, 'sessions'));
-  const bundle = 'node_modules/dsh-context-memory/';
+  const bundle = 'node_modules/@lucifergzsz/dsh-context-memory/';
   assert.deepEqual(readFileSync(join(profile, bundle, 'LICENSE')), readFileSync(join(project, 'LICENSE')));
   const packageInfo = JSON.parse(read(bundle + 'package.json'));
-  assert.match(read(bundle + packageInfo.dsh.bundle.patch), /name: dsh-context-memory/);
+  assert.match(read(bundle + packageInfo.dsh.bundle.patch), /name: '@lucifergzsz\/dsh-context-memory'/);
   assert.equal(read(bundle + packageInfo.exports['.'].default), readFileSync(join(root, 'dist/index.js'), 'utf8'));
   assert.equal(read('context-memory-archive.jsonl'), '');
   writeFileSync(join(profile, 'context-memory-archive.jsonl'), 'preserve contents');

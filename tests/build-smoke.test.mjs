@@ -4,8 +4,8 @@ import { Context } from '@deepseek-ai/cordis';
 import Commands from '@deepseek-ai/dsh-commands';
 import Sessions, { Session, SessionId } from '@deepseek-ai/dsh-session';
 // Self-reference resolves the package export (dist), never the TypeScript source.
-import * as plugin from 'dsh-context-memory';
-import { AdapterResponseError, EventLedger, parseCandidateResponse, parseEventResponse, processEventMessage } from 'dsh-context-memory/events';
+import * as plugin from '@lucifergzsz/dsh-context-memory';
+import { AdapterResponseError, EventLedger, parseCandidateResponse, parseEventResponse, processEventMessage } from '@lucifergzsz/dsh-context-memory/events';
 
 test('built package mounts and returns an exact fictional source through the command runtime', async (t) => {
   const ctx = new Context();
