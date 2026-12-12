@@ -4,17 +4,18 @@ import type {} from '@deepseek-ai/dsh-agent';
 import { summarizeEvents, type SessionLedger } from './session-ledger.ts';
 
 const factsName = 'context-memory:facts';
+const eventColumns = ['eventId', 'label', 'revision', 'status', 'attributes', 'sourceSeqs'] as const;
 
 export function registerToolGuidance(prompt: SystemPrompt, crossSession = false): () => void {
   return prompt.section({
     name: 'context-memory:guidance',
     order: 2300,
     text: [
-      '需要核对旧原话时，用 context_search_originals 找候选，再用 context_read_originals 读取正文。',
-      '用户提出、更正、取消或澄清重要事项时，用 context_update_event 随附逐字引文（引用本轮用户原话时可省略 seq）。',
-      '对象指代不明时，先用 context_update_event 登记 ambiguous 保留所有合理候选，再向用户中立追问。',
+      'context_search_originals 已含原话，需核对发言者、补查后续更正或取消时再用 context_read_originals。',
+      '新增、修改、取消或澄清重要事项用 context_update_event，逐字引用本轮用户原话可省略 seq。',
+      '改动对象有多种可能时，先用 context_update_event 登记 ambiguous 保留全部合理候选，再中立追问。',
       '只记录原话明确陈述的属性，不声称已执行工具未做的提醒或外部动作。按原话核对事实视图。',
-      ...(crossSession ? ['需核对其他历史会话已确认的事项时，用 context_search_cross_session，不自动改写当前会话账本。'] : []),
+      ...(crossSession ? ['用 context_search_cross_session 只读核对其他会话已归档的事项。'] : []),
     ].join('\n'),
   });
 }
@@ -27,8 +28,12 @@ export function registerFactContext(ctx: Context, ledgers: SessionLedger): void 
       const session = agent?.session;
       const ledger = session && ledgers.peekLedger(session);
       if (!ledger) return '';
-      const summary = summarizeEvents(ledger, {maxCancelled: 5});
-      if (!summary.events.length && !summary.pending.length) return '';
+      const {events, pending} = summarizeEvents(ledger, {maxCancelled: 5});
+      if (!events.length && !pending.length) return '';
+      // From two events onward a shared header is smaller than repeating the keys.
+      const summary = events.length < 2 ? {events, pending} : {
+        eventColumns, events: events.map(event => eventColumns.map(key => event[key] ?? null)), pending,
+      };
       // The native renderer interprets double opening braces as variables. Keep the JSON text literal.
       return JSON.stringify(summary).replace(/\{(?=\{)/gu, '\\u007b');
     },

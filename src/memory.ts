@@ -18,15 +18,12 @@ function outcome(record: LedgerEntry) {
 /** Explicit opt-in workflow; ports have no default implementation or network client. */
 export async function processEventMessage(ledger: EventLedger, sourceSeq: number, ports: SemanticPorts) {
   ledger.assertSourcesCurrent();
-  const source = structuredClone(ledger.source(sourceSeq));
-  // Earlier, not-yet-registered originals can also be cited by a proposal. Pin the entire
-  // bounded prefix locally; these hashes do not expand the material sent to the adapter.
-  const versions = ledger.sourceVersionsThrough(sourceSeq);
-  const intact = () => ledger.sourcesMatch(versions);
-  const unknown: MaterialCompleteness = {status: 'unknown', scope: 'adapter_candidates'};
   const replay = ledger.recordForSource(sourceSeq);
   if (replay) return {...outcome(replay), kind: 'already_processed' as const};
   if (sourceSeq <= ledger.latestSourceSeq) throw new Error('source order must increase before invoking adapters');
+  const source = structuredClone(ledger.source(sourceSeq));
+  const {intact, versionsFor} = ledger.pinSourcesThrough(sourceSeq);
+  const unknown: MaterialCompleteness = {status: 'unknown', scope: 'adapter_candidates'};
   const revision = ledger.revision;
   const snapshot = Object.freeze({sessionId: ledger.sessionId, throughSeq: sourceSeq, ledgerRevision: revision});
   const availableEvents = ledger.effectiveEvents();
@@ -38,9 +35,10 @@ export async function processEventMessage(ledger: EventLedger, sourceSeq: number
   if (result.hasMore === true) return {kind: 'needs_more_candidates' as const,
     completeness: {status: 'partial', scope: 'adapter_candidates'} as MaterialCompleteness};
   const ids = new Set<string>();
+  const byId = new Map(availableEvents.map(event => [event.eventId, event]));
   const candidates = result.targets.map(ref => {
-    const event = availableEvents.find(e => e.eventId === ref.eventId && e.revision === ref.expectedRevision);
-    if (!event || ids.has(ref.eventId)) throw new Error('invalid candidate target');
+    const event = byId.get(ref.eventId);
+    if (!event || event.revision !== ref.expectedRevision || ids.has(ref.eventId)) throw new Error('invalid candidate target');
     ids.add(ref.eventId); return event;
   });
   const rawProposal = await ports.interpretation.interpret({snapshot, source,
@@ -52,5 +50,5 @@ export async function processEventMessage(ledger: EventLedger, sourceSeq: number
     : decision.kind === 'create' || decision.kind === 'no_event' || decision.kind === 'insufficient_evidence' ? [] : [decision.eventId];
   if (targets.some(id => !ids.has(id))) return {kind: 'needs_more_candidates' as const,
     completeness: {status: 'partial', scope: 'adapter_candidates'} as MaterialCompleteness};
-  return outcome(ledger.apply(sourceSeq, proposal, 'complete', versions));
+  return outcome(ledger.apply(sourceSeq, proposal, 'complete', versionsFor(proposal.evidence)));
 }

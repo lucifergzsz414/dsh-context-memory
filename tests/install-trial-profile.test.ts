@@ -50,6 +50,7 @@ test('trial apply installs a local bundle with an isolated archive, and refuses 
   ]);
   type Patch = {id: string; config: Record<string, string>};
   const config = new Map((JSON.parse(read('cordis.patch.yml')) as Patch[]).map(p => [p.id, p.config]));
+  assert.deepEqual(config.get('tools'), {});
   assert.equal(config.get('context-memory')?.archivePath, join(profile, 'context-memory-archive.jsonl'));
   assert.equal(config.get('session-persistence-jsonl')?.root, join(profile, 'sessions'));
   const bundle = 'node_modules/@lucifergzsz/dsh-context-memory/';

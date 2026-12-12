@@ -15,37 +15,39 @@ export function factValidity(input: {sourceMatches: boolean; superseded: boolean
 
 /** One policy for both the current selection and explicitly annotated historical records. */
 export function buildFactView(entries: readonly LedgerEntry[], complete: boolean,
-  mode: 'current' | 'history'): FactView {
-  const facts: Omit<FactRecord, 'validity'>[] = [];
-  const latest = new Map<string, Map<string, number>>();
+  mode: 'current' | 'history', onlyEventId?: string): FactView {
+  const facts: FactRecord[] = [];
+  // Scanning backwards gives the immediate successor before we emit a fact.
+  // The undefined key is the event status, distinct from an attribute named "status".
+  const newer = new Map<string, Map<string | undefined, number>>();
   const cancelled = new Set<string>();
-  for (const entry of entries) {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
     const effect = entry.effect;
-    if (!effect) continue;
-    const add = (kind: 'attribute' | 'status', key: string, value: string) => {
-      const fields = latest.get(effect.eventId) ?? new Map<string, number>();
-      const identity = JSON.stringify([kind, key]);
-      const previous = fields.get(identity);
-      if (previous !== undefined) facts[previous]!.supersededBy = entry.revision;
-      fields.set(identity, facts.length); latest.set(effect.eventId, fields);
-      facts.push({eventId: effect.eventId, kind, key, value, recordRevision: entry.revision,
-        supersededBy: null, evidence: entry.evidence, sourceVersions: entry.sourceVersions});
+    if (!effect || effect.kind === 'unchanged') continue;
+    const {eventId} = effect;
+    if (onlyEventId !== undefined && eventId !== onlyEventId) continue;
+    if (mode === 'current' && cancelled.has(eventId)) continue;
+    const fields = newer.get(eventId) ?? new Map<string | undefined, number>();
+    newer.set(eventId, fields);
+    const add = (key: string | undefined, value: string) => {
+      const supersededBy = fields.get(key) ?? null;
+      fields.set(key, entry.revision);
+      const validity = factValidity({sourceMatches: complete, superseded: supersededBy !== null,
+        cancelled: key !== undefined && cancelled.has(eventId)});
+      if (mode === 'current' && !validity.eligible) return;
+      facts.push({eventId, kind: key === undefined ? 'status' : 'attribute', key: key ?? 'status', value,
+        recordRevision: entry.revision, supersededBy, evidence: entry.evidence, sourceVersions: entry.sourceVersions, validity});
     };
-    if (effect.kind === 'create') {
-      add('status', 'status', 'active');
-      for (const [key, value] of Object.entries(effect.attributes)) add('attribute', key, value);
-    } else if (effect.kind === 'set') {
-      for (const [key, value] of Object.entries(effect.changes)) add('attribute', key, value);
-    } else if (effect.kind === 'cancel') {
-      cancelled.add(effect.eventId);
-      add('status', 'status', 'cancelled');
+    if (effect.kind === 'cancel') {
+      cancelled.add(eventId);
+      add(undefined, 'cancelled');
+    } else if (effect.kind === 'create' || effect.kind === 'set') {
+      const attributes = effect.kind === 'create' ? effect.attributes : effect.changes;
+      for (const [key, value] of Object.entries(attributes).reverse()) add(key, value);
+      if (effect.kind === 'create') add(undefined, 'active');
     }
   }
-  const annotated = facts.map(fact => ({...fact, validity: factValidity({
-    sourceMatches: complete, superseded: fact.supersededBy !== null,
-    cancelled: fact.kind === 'attribute' && cancelled.has(fact.eventId),
-  })}));
-  return {ledgerRevision: entries.length, mode,
-    facts: mode === 'current' ? annotated.filter(f => f.validity.eligible) : annotated,
+  return {ledgerRevision: entries.length, mode, facts: facts.reverse(),
     completeness: {status: complete ? 'complete' : 'partial', scope: 'registered_sources'}};
 }

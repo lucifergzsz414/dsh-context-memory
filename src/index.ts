@@ -3,10 +3,10 @@ import { isDeepStrictEqual } from 'node:util';
 import type { CommandResult } from '@deepseek-ai/dsh-commands';
 import type { Session } from '@deepseek-ai/dsh-session';
 import { searchHistory } from './search.ts';
-import { isDialogue, type DialogueEvent } from './originals.ts';
+import { eventAt, isDialogue, type DialogueEvent } from './originals.ts';
 import { reviewOriginals } from './review.ts';
 import type { FactView, LedgerEntry } from './memory-contracts.ts';
-import { createSessionLedger, eventEntryKind, eventUpdateToolName, type SessionLedger } from './session-ledger.ts';
+import { createSessionLedger, eventEntryKind, eventUpdateToolName, failedToolResult, updateCall, type SessionLedger } from './session-ledger.ts';
 import { CrossSessionArchive } from './cross-session-archive.ts';
 import { registerPluginTools, type PluginToolRuntime } from './plugin-tools.ts';
 import { registerFactContext, registerToolGuidance } from './plugin-prompt.ts';
@@ -31,7 +31,7 @@ function query(session: Session, rawInput: string): CommandResult {
   const envelope = { sessionId: session.id, view: 'raw-log' };
 
   if (seq !== undefined && !match?.[1]) {
-    const event = session.events.find(event => event.seq === seq);
+    const event = eventAt(session, seq);
     if (!event || !isDialogue(event)) {
       return { kind: 'error', text: `当前会话未找到编号 ${seq} 的用户或助手完整消息；这不代表相关事实从未说过。` };
     }
@@ -39,9 +39,15 @@ function query(session: Session, rawInput: string): CommandResult {
     return success({ ...envelope, event });
   }
 
-  const events = session.events.filter((event): event is DialogueEvent =>
-    isDialogue(event) && (seq === undefined || event.seq < seq));
-  const page = events.slice(-PAGE_SIZE);
+  const page: DialogueEvent[] = [];
+  let hasMore = false;
+  for (let i = Math.min(seq ?? session.seq, session.seq) - 1; i >= 0; i--) {
+    const event = eventAt(session, i)!;
+    if (!isDialogue(event)) continue;
+    if (page.length === PAGE_SIZE) { hasMore = true; break; }
+    page.push(event);
+  }
+  page.reverse();
   return success({
     ...envelope,
     entries: page.map(event => {
@@ -52,7 +58,7 @@ function query(session: Session, rawInput: string): CommandResult {
         surfaceOp: event.surfaceOp, sourceEventSeqs: event.sourceEventSeqs,
       };
     }),
-    nextBeforeSeq: events.length > PAGE_SIZE ? page[0]!.seq : null,
+    nextBeforeSeq: hasMore ? page[0]!.seq : null,
   });
 }
 
@@ -122,16 +128,14 @@ function archiveOnSuccess(ctx: Context, ledgers: SessionLedger, archive: CrossSe
     const entry = calls.get(id);
     if (!entry) return;
     calls.delete(id);
-    if (event.data.error || event.data.message.content[0]?.isError) return;
-    const at = event.sourceEventSeqs?.[0];
-    const call = at === undefined ? session.events.slice(0, event.seq).reverse().find(e => e.type === 'tool/call' && e.data.callId === id) : session.events[at];
-    if (call?.type !== 'tool/call' || call.data.name !== eventUpdateToolName || call.data.callId !== id ||
-        call.data.turn !== event.data.turn || call.data.step !== event.data.step || entry.sourceSeq >= call.seq ||
+    if (failedToolResult(event.data)) return;
+    const call = updateCall(session, event);
+    if (!call || entry.sourceSeq >= call.seq ||
         !isDeepStrictEqual(event.data.meta, {kind: eventEntryKind, sourceSeq: entry.sourceSeq, proposal: entry.proposal})) return;
     archive.record(ledgers.getLedger(session), entry);
   });
   return (session: Session, entry: LedgerEntry, callId?: string) => {
-    const last = session.events.at(-1);
+    const last = eventAt(session, session.seq - 1);
     const id = callId ?? (last?.type === 'tool/call' && last.data.name === eventUpdateToolName ? last.data.callId : undefined);
     if (!id) return;
     const calls = staged.get(session) ?? new Map<string, LedgerEntry>();

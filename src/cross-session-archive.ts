@@ -4,9 +4,10 @@ import { appendFileSync, closeSync, fsyncSync, lstatSync, openSync, readFileSync
 import { dirname, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { EventLedger } from './event-ledger.ts';
+import { buildFactView } from './fact-view.ts';
 import type { LedgerEntry, SourceSpan } from './memory-contracts.ts';
 import { dataArray, dataText, integer, object, text } from './experiment-validation.ts';
-import { extractFeatures, scoreDocuments, searchQueries } from './search.ts';
+import { compileQuery, scoreDocuments, searchQueries } from './search.ts';
 
 interface ArchiveRow {
   kind: 'event-v1'; sessionId: string; sourceSeq: number; eventId: string; label: string;
@@ -169,11 +170,12 @@ export class CrossSessionArchive {
   }
 
   private recordConfirmed(ledger: EventLedger, entry: LedgerEntry, effect: NonNullable<LedgerEntry['effect']>) {
-    const view = ledger.factView();
-    if (view.completeness.status !== 'complete') throw Error('归档原话已更改。');
-    const facts = view.facts.filter(f => f.eventId === effect.eventId);
+    // Validate all registered sources, then project only the event being published.
+    if (!ledger.sourcesMatch()) throw Error('归档原话已更改。');
+    const history = ledger.history();
+    const {facts} = buildFactView(history, true, 'current', effect.eventId);
     if (!facts.some(f => f.recordRevision === entry.revision) || facts.some(f => f.recordRevision > entry.revision)) return;
-    const creation = ledger.history().find(e => e.effect?.kind === 'create' && e.effect.eventId === effect.eventId)?.effect;
+    const creation = history.find(e => e.effect?.eventId === effect.eventId)?.effect;
     if (creation?.kind !== 'create') throw Error('归档缺少事项来源。');
     const spans = facts.flatMap(f => f.evidence).map(({seq, blockIndex, start, end, quote}) => ({seq, blockIndex, start, end, quote}));
     const unique = new Map(spans.map(span => [JSON.stringify([span.seq, span.blockIndex, span.start, span.end]), span]));
@@ -207,10 +209,12 @@ export class CrossSessionArchive {
       (args.includeCurrentSession || row.sessionId !== currentSessionId) && (status === 'all' || row.status === status));
     let matches = candidates.sort((a, b) => b.archivedAt.localeCompare(a.archivedAt));
     if (queries.length) {
-      const documents = candidates.map(row => extractFeatures(
-        [row.eventId, row.label, ...Object.values(row.attributes), ...row.evidence.map(e => e.quote)].join('\n'), true));
+      const {postings, collect} = compileQuery(queries);
+      candidates.forEach((row, index) => {
+        collect([row.eventId, row.label, ...Object.values(row.attributes), ...row.evidence.map(e => e.quote)].join('\n'), index);
+      });
       // Stable sorting preserves timestamp/append order for equally relevant rows.
-      matches = scoreDocuments(documents, [...extractFeatures(queries.join('\n'))])
+      matches = scoreDocuments(postings, candidates.length)
         .sort((a, b) => b.score - a.score).map(match => candidates[match.index]!);
     }
     const items = matches.slice(offset, offset + limit).map(r => ({

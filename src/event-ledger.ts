@@ -1,5 +1,5 @@
 import type { Session } from '@deepseek-ai/dsh-session';
-import { dialogueSnapshot, isDialogue } from './originals.ts';
+import { dialogueSnapshot, eventAt, isDialogue, type DialogueEvent } from './originals.ts';
 import type { Attributes, CompletenessStatus, EventEffect, EventProposal, EventState, EventTarget, LedgerEntry, PendingClarification, SourceSpan, SourceVersion } from './memory-contracts.ts';
 import { buildFactView, sourceVersion } from './fact-view.ts';
 
@@ -10,6 +10,22 @@ function freeze<T>(value: T): T {
   }
   return value;
 }
+
+// Appends are deep-frozen. Detached restores can still contain mutable data.
+function frozenData(value: unknown): boolean {
+  if (value === null || typeof value !== 'object') return typeof value !== 'function';
+  if (!Object.isFrozen(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== null && proto !== Object.prototype && proto !== Array.prototype) return false;
+  for (const key of Object.getOwnPropertyNames(value)) {
+    const field = Object.getOwnPropertyDescriptor(value, key)!;
+    if (!Object.hasOwn(field, 'value') || !frozenData(field.value)) return false;
+  }
+  return true;
+}
+
+interface RegisteredSource { version: SourceVersion; immutable?: DialogueEvent }
+
 function attributes(value: Attributes): void {
   if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.keys(value).length ||
       Object.entries(value).some(([key, text]) => !key.trim() || typeof text !== 'string')) {
@@ -22,29 +38,75 @@ export class EventLedger {
   readonly sessionId: string;
   private session: Session;
   private entries: LedgerEntry[] = [];
-  private readonly registeredSources = new Map<number, SourceVersion>();
+  // Index the last mutating entry, including cancellation. An unchanged receipt keeps its target revision.
+  private readonly latestChanges = new Map<string, LedgerEntry>();
+  private readonly registeredSources = new Map<number, RegisteredSource>();
   constructor(session: Session) { this.session = session; this.sessionId = session.id; }
   get revision(): number { return this.entries.length; }
   get latestSourceSeq(): number { return this.entries.at(-1)?.sourceSeq ?? -1; }
   history(): readonly LedgerEntry[] { return Object.freeze([...this.entries]); }
-  recordForSource(seq: number): LedgerEntry | undefined { return this.entries.find(e => e.sourceSeq === seq); }
+  recordForSource(seq: number): LedgerEntry | undefined {
+    // Source order is monotonic. Multiple decisions on one message form a contiguous group.
+    let lo = 0, hi = this.entries.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (this.entries[mid]!.sourceSeq < seq) lo = mid + 1;
+      else hi = mid;
+    }
+    const first = this.entries[lo];
+    return first?.sourceSeq === seq ? first : undefined;
+  }
   sourceVersion(seq: number): SourceVersion { return sourceVersion(this.sessionId, this.source(seq)); }
+  private versionOf(event: DialogueEvent): SourceVersion {
+    const registered = this.registeredSources.get(event.seq);
+    return registered?.immutable === event ? registered.version : sourceVersion(this.sessionId, event);
+  }
   sourceVersionsThrough(seq: number): readonly SourceVersion[] {
     this.source(seq);
-    return freeze(dialogueSnapshot(this.session, seq).map(event => sourceVersion(this.sessionId, event)));
+    return freeze(dialogueSnapshot(this.session, seq).map(event => this.versionOf(event)));
+  }
+  /** Pin unregistered originals only for this adapter round. Hash immutable ones if replaced or cited. */
+  pinSourcesThrough(throughSeq: number) {
+    const pins = new Map<number, DialogueEvent | SourceVersion>();
+    for (const event of dialogueSnapshot(this.session, throughSeq)) {
+      if (!this.registeredSources.has(event.seq)) {
+        pins.set(event.seq, frozenData(event) ? event : sourceVersion(this.sessionId, event));
+      }
+    }
+    const version = (pin: DialogueEvent | SourceVersion) => 'type' in pin ? sourceVersion(this.sessionId, pin) : pin;
+    return {
+      intact: () => {
+        if (!this.sourcesMatch()) return false;
+        for (const [seq, pin] of pins) {
+          if ('type' in pin && eventAt(this.session, seq) === pin) continue;
+          if (!this.sourceMatches(version(pin))) return false;
+        }
+        return true;
+      },
+      versionsFor: (evidence: readonly SourceSpan[]) => {
+        const versions: SourceVersion[] = [];
+        for (const seq of new Set(evidence.map(span => span.seq))) {
+          const pin = pins.get(seq) ?? this.registeredSources.get(seq)?.version;
+          if (pin) versions.push(version(pin));
+        }
+        return freeze(versions);
+      },
+    };
   }
   sourceMatches(version: SourceVersion): boolean {
-    try { return version.sessionId === this.sessionId && this.sourceVersion(version.seq).sha256 === version.sha256; }
-    catch { return false; }
+    try {
+      if (version.sessionId !== this.sessionId) return false;
+      return this.versionOf(this.source(version.seq)).sha256 === version.sha256;
+    } catch { return false; }
   }
   sourcesMatch(capturedVersions: readonly SourceVersion[] = []): boolean {
     const checked = new Set<number>();
     for (const version of capturedVersions) {
       const registered = this.registeredSources.get(version.seq);
-      if ((registered && registered.sha256 !== version.sha256) || !this.sourceMatches(version)) return false;
+      if ((registered && registered.version.sha256 !== version.sha256) || !this.sourceMatches(version)) return false;
       checked.add(version.seq);
     }
-    for (const version of this.registeredSources.values()) {
+    for (const {version} of this.registeredSources.values()) {
       if (!checked.has(version.seq) && !this.sourceMatches(version)) return false;
     }
     return true;
@@ -56,20 +118,35 @@ export class EventLedger {
   /** Candidate identity/status remain visible, but retired attributes are never current material. */
   effectiveEvents(): readonly EventState[] {
     this.assertSourcesCurrent();
-    const facts = buildFactView(this.entries, true, 'current').facts;
-    return freeze(this.projectEvents().map(event => ({...event, attributes: Object.fromEntries(
-      facts.filter(f => f.eventId === event.eventId && f.kind === 'attribute').map(f => [f.key, f.value]),
-    )})));
+    const attributes = new Map<string, [string, string][]>();
+    for (const fact of buildFactView(this.entries, true, 'current').facts) {
+      if (fact.kind !== 'attribute') continue;
+      const fields = attributes.get(fact.eventId) ?? [];
+      fields.push([fact.key, fact.value]);
+      attributes.set(fact.eventId, fields);
+    }
+    return this.projectEvents(attributes);
   }
   source(seq: number) {
-    const event = Number.isSafeInteger(seq) && seq >= 0 ? this.session.events[seq] : undefined;
+    const event = Number.isSafeInteger(seq) && seq >= 0 ? eventAt(this.session, seq) : undefined;
     if (!event || !isDialogue(event)) throw new Error('source must be an existing dialogue event');
     return event;
   }
-  recentSources(seq: number) { this.source(seq); return Object.freeze(dialogueSnapshot(this.session, seq).slice(-6)); }
+  recentSources(seq: number) {
+    const recent = [this.source(seq)];
+    for (let i = seq - 1; i >= 0 && recent.length < 6; i--) {
+      const event = eventAt(this.session, i);
+      if (event && isDialogue(event)) recent.push(event);
+    }
+    return Object.freeze(recent.reverse());
+  }
   pending(): readonly PendingClarification[] {
-    const resolved = new Set(this.entries.map(e => e.resolvesPendingId));
-    return Object.freeze(this.entries.flatMap(e => e.pending && !resolved.has(e.pending.id) ? [e.pending] : []));
+    const open = new Map<string, PendingClarification>();
+    for (const {pending, resolvesPendingId} of this.entries) {
+      if (pending) open.set(pending.id, pending);
+      if (resolvesPendingId) open.delete(resolvesPendingId);
+    }
+    return Object.freeze([...open.values()]);
   }
   /** Compatibility/operational projection, including historical attributes of cancelled entities.
    * Fact consumers must use factView(); retrieval uses effectiveEvents(). */
@@ -77,22 +154,23 @@ export class EventLedger {
     this.assertSourcesCurrent();
     return this.projectEvents();
   }
-  private projectEvents(): readonly EventState[] {
-    const events = new Map<string, EventState>();
+  private projectEvents(effective?: Map<string, [string, string][]>): readonly EventState[] {
+    // Each projection owns its histories until the completed result is frozen.
+    const events = new Map<string, EventState & {history: number[]}>();
     for (const entry of this.entries) {
       const effect = entry.effect;
       if (!effect) continue;
       const old = events.get(effect.eventId);
       if (effect.kind === 'create') {
-        events.set(effect.eventId, {eventId: effect.eventId, label: effect.label, attributes: {...effect.attributes},
+        const attributes = effective ? Object.fromEntries(effective.get(effect.eventId) ?? []) : {...effect.attributes};
+        events.set(effect.eventId, {eventId: effect.eventId, label: effect.label, attributes,
           status: 'active', revision: entry.revision, history: [entry.revision]});
       } else {
         if (!old) throw new Error('invalid derived history');
-        events.set(effect.eventId, {...old,
-          attributes: effect.kind === 'set' ? {...old.attributes, ...effect.changes} : old.attributes,
-          status: effect.kind === 'cancel' ? 'cancelled' : old.status,
-          revision: effect.kind === 'unchanged' ? old.revision : entry.revision,
-          history: [...old.history, entry.revision]});
+        old.history.push(entry.revision);
+        if (effect.kind !== 'unchanged') old.revision = entry.revision;
+        if (effect.kind === 'cancel') old.status = 'cancelled';
+        if (effect.kind === 'set' && !effective) old.attributes = {...old.attributes, ...effect.changes};
       }
     }
     return freeze([...events.values()]);
@@ -113,36 +191,57 @@ export class EventLedger {
   apply(sourceSeq: number, input: EventProposal, candidateCompleteness: CompletenessStatus = 'unknown',
     capturedVersions?: readonly SourceVersion[], options?: {allowSameSourceSeq?: boolean}): LedgerEntry {
     this.assertSourcesCurrent();
+    return this.#append(sourceSeq, input, candidateCompleteness, capturedVersions, options?.allowSameSourceSeq === true);
+  }
+  /** No live ledger is exposed while consuming the synchronous recovery stream. */
+  static replay(session: Session, records: Iterable<{
+    sourceSeq: number; proposal: EventProposal; versions: readonly SourceVersion[];
+  }>): EventLedger | undefined {
+    let ledger: EventLedger | undefined;
+    for (const {sourceSeq, proposal, versions} of records) {
+      ledger ??= new EventLedger(session);
+      ledger.#append(sourceSeq, proposal, 'complete', versions, true);
+    }
+    ledger?.assertSourcesCurrent();
+    return ledger;
+  }
+  #append(sourceSeq: number, input: EventProposal, candidateCompleteness: CompletenessStatus,
+    capturedVersions: readonly SourceVersion[] | undefined, allowSameSourceSeq: boolean): LedgerEntry {
     const source = this.source(sourceSeq);
-    const existing = this.recordForSource(sourceSeq);
+    const existing = sourceSeq <= this.latestSourceSeq && this.recordForSource(sourceSeq);
     if (existing) {
       const serialized = JSON.stringify(input);
       if (JSON.stringify(existing.proposal) === serialized) return existing;
-      if (options?.allowSameSourceSeq !== true) throw new Error('source already has a different decision');
-      const duplicate = this.entries.find(e => e.sourceSeq === sourceSeq && JSON.stringify(e.proposal) === serialized);
-      if (duplicate) return duplicate;
+      if (!allowSameSourceSeq) throw new Error('source already has a different decision');
+      // One-based revision is the array index of the following entry.
+      for (let i = existing.revision; this.entries[i]?.sourceSeq === sourceSeq; i++) {
+        const entry = this.entries[i]!;
+        if (JSON.stringify(entry.proposal) === serialized) return entry;
+      }
     }
     if (sourceSeq < this.latestSourceSeq) throw new Error('source order must increase');
     // Detach adapter-owned objects before validating or storing them.
     const proposal = structuredClone(input);
     this.validateEvidence(proposal.evidence, sourceSeq);
     const expected = capturedVersions && new Map(capturedVersions.map(version => [version.seq, version]));
-    const versions = new Map<number, SourceVersion>();
+    const versions = new Map<number, RegisteredSource>();
     for (const {seq} of proposal.evidence) {
       if (versions.has(seq)) continue;
-      const version = this.registeredSources.get(seq) ?? this.sourceVersion(seq);
+      let registered = this.registeredSources.get(seq);
+      if (!registered) {
+        const event = this.source(seq);
+        registered = {version: sourceVersion(this.sessionId, event), immutable: frozenData(event) ? event : undefined};
+      }
       const captured = expected?.get(seq);
-      if (expected && (captured?.sessionId !== this.sessionId || captured.sha256 !== version.sha256)) {
+      if (expected && (captured?.sessionId !== this.sessionId || captured.sha256 !== registered.version.sha256)) {
         throw new Error('source version changed before commit');
       }
-      versions.set(seq, version);
+      versions.set(seq, registered);
     }
-    const current = this.projectEvents();
     const target = (ref: EventTarget, requireActive = true) => {
-      const event = current.find(e => e.eventId === ref.eventId);
+      const event = this.latestChanges.get(ref.eventId);
       if (!event || event.revision !== ref.expectedRevision) throw new Error('unknown or stale event target');
-      if (requireActive && event.status === 'cancelled') throw new Error('cancelled event cannot be implicitly revived');
-      return event;
+      if (requireActive && event.effect?.kind === 'cancel') throw new Error('cancelled event cannot be implicitly revived');
     };
     const decision = proposal.decision;
     let effect: EventEffect | null = null;
@@ -155,7 +254,7 @@ export class EventLedger {
         if (!decision.reason.trim() || !decision.question.trim()) throw new Error('insufficient evidence needs a reason and question');
         break;
       case 'create':
-        if (!decision.eventId.trim() || !decision.label.trim() || current.some(e => e.eventId === decision.eventId)) throw new Error('invalid or duplicate event identity');
+        if (!decision.eventId.trim() || !decision.label.trim() || this.latestChanges.has(decision.eventId)) throw new Error('invalid or duplicate event identity');
         attributes(decision.attributes); effect = decision; break;
       case 'set': attributes(decision.changes); target(decision); effect = decision; break;
       case 'cancel': target(decision); effect = decision; break;
@@ -185,10 +284,11 @@ export class EventLedger {
     }
     const entry: LedgerEntry = freeze({revision: this.revision + 1, sourceSeq, sourceTime: source.time, proposal,
       effect, pending, resolvesPendingId, evidence,
-      sourceVersions: [...new Set(evidence.map(s => s.seq))].map(seq => versions.get(seq) ?? this.registeredSources.get(seq)!),
+      sourceVersions: [...new Set(evidence.map(s => s.seq))].map(seq => (versions.get(seq) ?? this.registeredSources.get(seq)!).version),
       candidateCompleteness});
-    for (const version of entry.sourceVersions) this.registeredSources.set(version.seq, version);
+    for (const [seq, registered] of versions) this.registeredSources.set(seq, registered);
     this.entries.push(entry);
+    if (effect && effect.kind !== 'unchanged') this.latestChanges.set(effect.eventId, entry);
     return entry;
   }
 }

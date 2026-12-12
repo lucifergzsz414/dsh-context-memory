@@ -15,12 +15,18 @@ export function searchQueries(args: {query?: unknown; queries?: unknown}, requir
   return queries.map(query => query.trim());
 }
 
-// Normalization is for matching only. Returned evidence always uses the native event.
+function normalize(text: string, lower = true) {
+  // ASCII and basic Han are stable. The listed punctuation stays a token separator under NFKC.
+  if (/[^\x00-\x7f\u4e00-\u9fff。，、！？：；“”‘’（）《》]/.test(text)) text = text.normalize('NFKC');
+  return lower ? text.toLowerCase() : text;
+}
+const tokens = (normalized: string) => normalized.replace(/(\p{Script=Han}+)/gu, ' $1 ').match(/[\p{L}\p{N}]+/gu) ?? [];
+const isHan = (term: string) => /^\p{Script=Han}+$/u.test(term);
+
 export function extractFeatures(text: string, document = false): Set<string> {
-  const normalized = text.normalize('NFKC').toLowerCase().replace(/(\p{Script=Han}+)/gu, ' $1 ');
   const result = new Set<string>();
-  for (const token of normalized.match(/[\p{L}\p{N}]+/gu) ?? []) {
-    if (/^\p{Script=Han}+$/u.test(token)) {
+  for (const token of tokens(normalize(text))) {
+    if (isHan(token)) {
       const chars = Array.from(token);
       if (document || chars.length === 1) for (const char of chars) result.add(char);
       for (let i = 1; i < chars.length; i++) result.add(chars[i - 1]! + chars[i]!);
@@ -29,54 +35,87 @@ export function extractFeatures(text: string, document = false): Set<string> {
   return result;
 }
 
-export function scoreDocuments(documents: Set<string>[], wanted: string[]) {
-  const weights = new Map(wanted.map(term => {
-    const frequency = documents.filter(doc => doc.has(term)).length;
-    return [term, Math.log(1 + (documents.length - frequency + 0.5) / (frequency + 0.5))];
-  }));
-  return documents.flatMap((doc, index) => {
-    const matchedFeatures = wanted.filter(term => doc.has(term));
-    if (!matchedFeatures.length) return [];
-    const score = matchedFeatures.reduce((sum, term) => sum + weights.get(term)!, 0);
-    return [{index, score, matchedFeatures}];
-  });
+// Accumulate only query features, while counting searchable blocks even on a miss.
+export function compileQuery(queries: readonly string[]) {
+  const wanted = [...extractFeatures(queries.join('\n'))];
+  const postings = new Map(wanted.map(term => [term, [] as number[]]));
+  const han = wanted.filter(isHan);
+  const words = wanted.filter(term => !isHan(term));
+  function record(term: string, index: number) {
+    const indices = postings.get(term);
+    // Each document is scanned in order. Repeated words and blocks count only once.
+    if (indices && indices.at(-1) !== index) indices.push(index);
+  }
+  function collect(text: string, index: number): boolean {
+    // Bound repeated substring scans for long clues by tokenizing the block once.
+    if (wanted.length > 32) {
+      const terms = extractFeatures(text, true);
+      for (const term of terms) record(term, index);
+      return terms.size > 0;
+    }
+    const normalized = normalize(text, words.length > 0);
+    // Han unigrams and bigrams are literal substrings. Other clues require entire tokens.
+    for (const term of han) if (normalized.includes(term)) record(term, index);
+    if (words.length && words.some(term => normalized.includes(term))) {
+      for (const token of tokens(normalized)) record(token, index);
+    }
+    return /[\p{L}\p{N}]/u.test(normalized);
+  }
+  return {postings, collect};
+}
+
+export function scoreDocuments(postings: Map<string, number[]>, count: number) {
+  const hits: {index: number; score: number; matchedFeatures: string[]}[] = [];
+  for (const [term, indices] of postings) {
+    const weight = Math.log(1 + (count - indices.length + 0.5) / (indices.length + 0.5));
+    for (const index of indices) {
+      const hit = hits[index] ??= {index, score: 0, matchedFeatures: []};
+      hit.score += weight;
+      hit.matchedFeatures.push(term);
+    }
+  }
+  return hits.filter(Boolean);
 }
 
 export function searchOriginals(session: Session, question: string | readonly string[], snapshotSeq: number, offset: number,
   include?: (event: DialogueEvent) => boolean, order: 'relevance' | 'recent' = 'relevance') {
   const queries = typeof question === 'string' ? [question] : question;
-  const wanted = [...extractFeatures(queries.join('\n'))];
-  if (!wanted.length) return {error: USAGE};
+  const {postings, collect} = compileQuery(queries);
+  if (!postings.size) return {error: USAGE};
 
   const snapshot = dialogueSnapshot(session, snapshotSeq);
   const dialogue = include ? snapshot.filter(include) : snapshot;
   let skippedNonTextBlocks = 0;
   let scannedTextCharacters = 0;
-  const documents = dialogue.map(event => {
+  let searchableDialogueCount = 0;
+  dialogue.forEach((event, index) => {
     const message = event.type === 'user/message' ? event.data : event.data.message;
-    const terms = new Set<string>();
+    let searchable = false;
     for (const block of message.content) {
       if (block.type !== 'text') { skippedNonTextBlocks++; continue; }
       scannedTextCharacters += block.text.length;
-      for (const term of extractFeatures(block.text, true)) terms.add(term);
+      if (collect(block.text, index)) searchable = true;
     }
-    return terms;
+    if (searchable) searchableDialogueCount++;
   });
-  const candidates = scoreDocuments(documents, wanted).map(({index, score, matchedFeatures}) => {
-    // Neighbors are context, not a claim of coreference or current factual authority.
-    const contextSeqs = dialogue.slice(Math.max(0, index - 1), index + 2)
-      .filter(event => event.seq !== dialogue[index]!.seq).map(event => event.seq);
-    return { seq: dialogue[index]!.seq, score, matchedFeatures, contextSeqs };
-  }).sort((a, b) => order === 'recent' ? b.seq - a.seq : b.score - a.score || b.seq - a.seq);
+  const candidates = scoreDocuments(postings, dialogue.length);
+  if (order === 'recent') candidates.reverse();
+  else candidates.sort((a, b) => b.score - a.score || b.index - a.index);
   if (offset > candidates.length) return {error: '偏移超过当前快照候选范围；请从第一页重新查询。'};
-  const page = candidates.slice(offset, offset + PAGE_SIZE);
-  const evidenceSeqs = new Set(page.flatMap(candidate => [candidate.seq, ...candidate.contextSeqs]));
+  const evidence = new Set<DialogueEvent>();
+  const page = candidates.slice(offset, offset + PAGE_SIZE).map(({index, score, matchedFeatures}) => {
+    // Neighbors are context, not a claim of coreference or current factual authority.
+    const window = dialogue.slice(Math.max(0, index - 1), index + 2);
+    for (const event of window) evidence.add(event);
+    const contextSeqs = window.filter(event => event.seq !== dialogue[index]!.seq).map(event => event.seq);
+    return { seq: dialogue[index]!.seq, score, matchedFeatures, contextSeqs };
+  });
   const hasMoreCandidates = offset + page.length < candidates.length;
   return {
     candidates: page, candidatesTotal: candidates.length, hasMoreCandidates,
-    evidence: dialogue.filter(event => evidenceSeqs.has(event.seq)),
+    evidence: [...evidence].sort((a, b) => a.seq - b.seq),
     scannedDialogueCount: dialogue.length,
-    searchableDialogueCount: documents.filter(doc => doc.size > 0).length,
+    searchableDialogueCount,
     skippedNonTextBlocks, scannedTextCharacters,
   };
 }

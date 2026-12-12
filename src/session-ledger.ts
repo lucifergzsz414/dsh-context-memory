@@ -1,11 +1,13 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session';
 import { EventLedger } from './event-ledger.ts';
-import type { EventProposal, EventState, FactRecord } from './memory-contracts.ts';
+import { buildFactView, sourceVersion } from './fact-view.ts';
+import type { EventProposal, EventState, FactRecord, SourceVersion } from './memory-contracts.ts';
 import { parseEventResponse } from './adapter-response.ts';
-import { integer, object } from './experiment-validation.ts';
-import { materialBundle, originalMaterials } from './minimal-material.ts';
-import { locateQuotedProposal } from './quote-evidence.ts';
+import { integer, object, text } from './experiment-validation.ts';
+import { eventAt, isOwnSeq, sessionSnapshot } from './originals.ts';
+import { originalMaterial } from './minimal-material.ts';
+import { locateQuotedProposal, uniqueQuoteStart } from './quote-evidence.ts';
 
 export const eventUpdateToolName = 'context_update_event';
 export const eventEntryKind = 'context-memory/entry-v1';
@@ -14,9 +16,8 @@ export interface EventEntryMeta {kind: typeof eventEntryKind; sourceSeq: number;
 export interface QuotedEvidence {sessionId: string; seq?: number; blockIndex: number; quote: string}
 
 function latestUserSeq(session: Session): number {
-  const events = session.events;
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i]!;
+  for (let i = session.seq - 1; i >= 0; i--) {
+    const event = eventAt(session, i)!;
     if (event.type === 'user/message' && event.data.source.kind === 'user') return event.seq;
   }
   throw Error('current session has no user original');
@@ -26,63 +27,77 @@ function locate(ledger: EventLedger, seq: number, decision: unknown,
   evidence: readonly (QuotedEvidence & {seq: number})[]) {
   const cited = new Set(evidence.map(item => item.seq));
   cited.delete(seq);
-  const selected = cited.size > 0 ? originalMaterials(ledger, seq).filter(item => cited.has(item.seq)) : [];
-  return locateQuotedProposal({decision, evidence}, materialBundle(ledger, seq, selected), ledger);
+  const current = originalMaterial(ledger, seq);
+  if (!current) throw Error('current source must be a user original');
+  const selectedOriginals = [...cited].filter(n => n < seq).flatMap(n => originalMaterial(ledger, n) ?? []);
+  return locateQuotedProposal({decision, evidence}, {current, selectedOriginals, linkedOriginals: []}, ledger);
 }
 
 type ToolResultEvent = SessionEvent<'tool/result'>;
 type ToolCallEvent = SessionEvent<'tool/call'>;
 
-function updateCall(events: Session['events'], result: ToolResultEvent): ToolCallEvent | undefined {
-  const matches = (event: Session['events'][number] | undefined): event is ToolCallEvent =>
+export function updateCall(session: Session, result: ToolResultEvent): ToolCallEvent | undefined {
+  const matches = (event: SessionEvent | undefined): event is ToolCallEvent =>
     event?.type === 'tool/call' && event.seq < result.seq &&
     event.data.callId === result.data.message.source.callId &&
     event.data.turn === result.data.turn && event.data.step === result.data.step;
   const linked = result.sourceEventSeqs?.[0];
   if (linked !== undefined) {
-    const call = events[linked];
+    const call = eventAt(session, linked);
     return matches(call) && call.data.name === eventUpdateToolName ? call : undefined;
   }
   for (let i = result.seq - 1; i >= 0; i--) {
-    const call = events[i];
+    const call = eventAt(session, i);
     if (matches(call)) return call.data.name === eventUpdateToolName ? call : undefined;
   }
   return undefined;
 }
 
-function failedResult(event: ToolResultEvent): boolean {
-  return event.data.error !== undefined || event.data.message.content[0]?.isError === true;
+// DSH 0.2 uses a tool-role message; 0.1 keeps the error flag on its result block.
+export function failedToolResult({message, error}: {message: {isError?: boolean; content: readonly object[]}; error?: unknown}): boolean {
+  const first = message.content[0];
+  return error !== undefined || message.isError === true || (!!first && 'isError' in first && first.isError === true);
 }
 
-function rehydrateLedger(session: Session, events: Session['events'], start: number): EventLedger | undefined {
-  let ledger: EventLedger | undefined;
-  for (let i = start; i < events.length; i++) {
-    const event = events[i]!;
-    if (event.type !== 'tool/result' || failedResult(event)) continue;
-    const meta = event.data.meta;
-    if (!meta || typeof meta !== 'object' || Array.isArray(meta) || meta.kind !== eventEntryKind) continue;
-    try {
+function rehydrateLedger(session: Session, start: number): EventLedger | undefined {
+  let resultSeq: number | undefined;
+  function* records() {
+    for (const event of sessionSnapshot(session, start)) {
+      if (event.type !== 'tool/result' || failedToolResult(event.data)) continue;
+      const meta = event.data.meta;
+      if (!meta || typeof meta !== 'object' || Array.isArray(meta) || meta.kind !== eventEntryKind) continue;
+      resultSeq = event.seq;
       const entry = object(meta, ['kind', 'sourceSeq', 'proposal']);
-      const call = updateCall(events, event);
+      const call = updateCall(session, event);
       if (!call) throw Error('recovery entry does not match an event update call');
       const seq = integer(entry.sourceSeq, 0, call.seq - 1);
       const proposal = parseEventResponse(entry.proposal);
       const originalId = proposal.evidence[0]!.sessionId;
-      const inherited = event.seq < (session.header.seedLength ?? session.firstLiveSeq);
-      if ((!inherited && originalId !== session.id) || proposal.evidence.some(span => span.sessionId !== originalId))
+      if ((isOwnSeq(session, event.seq) && originalId !== session.id) || proposal.evidence.some(span => span.sessionId !== originalId))
         throw Error('quote session does not match the log');
-      ledger ??= new EventLedger(session);
-      const quotes = proposal.evidence.map(({seq, blockIndex, quote}) => ({sessionId: session.id, seq, blockIndex, quote}));
-      const checked = locate(ledger, seq, proposal.decision, quotes).proposal;
-      if (checked.evidence.some((span, n) => span.start !== proposal.evidence[n]!.start || span.end !== proposal.evidence[n]!.end))
-        throw Error('recorded quote coordinates do not match the original');
-      ledger.apply(seq, checked, 'complete', undefined, {allowSameSourceSeq: true});
-    } catch (cause) {
-      const reason = cause instanceof Error ? cause.message : 'invalid entry';
-      throw Error(`invalid context-memory entry at tool/result seq ${event.seq}: ${reason}`, {cause});
+      // The parsed receipt already has UTF-16 spans. Verify them against the log before replay.
+      const versions = new Map<number, SourceVersion>();
+      for (const span of proposal.evidence) {
+        if (span.seq > seq) throw Error('future quote source');
+        const source = eventAt(session, integer(span.seq));
+        if (source?.type !== 'user/message' || source.data.source.kind !== 'user') throw Error('quote source is not a user original');
+        const block = source.data.content[integer(span.blockIndex)];
+        if (block?.type !== 'text' || uniqueQuoteStart(block.text, text(span.quote)) !== span.start)
+          throw Error('recorded quote coordinates do not match the original');
+        span.sessionId = session.id;
+        if (!versions.has(span.seq)) versions.set(span.seq, sourceVersion(session.id, source));
+      }
+      yield {sourceSeq: seq, proposal, versions: [...versions.values()]};
+      resultSeq = undefined;
     }
   }
-  return ledger;
+  try {
+    return EventLedger.replay(session, records());
+  } catch (cause) {
+    if (resultSeq === undefined) throw cause;
+    const reason = cause instanceof Error ? cause.message : 'invalid entry';
+    throw Error(`invalid context-memory entry at tool/result seq ${resultSeq}: ${reason}`, {cause});
+  }
 }
 
 export function createSessionLedger(ctx: Context) {
@@ -90,8 +105,13 @@ export function createSessionLedger(ctx: Context) {
   let ledgers = new WeakMap<Session, EventLedger | number>();
   ctx.on('session/disposed', session => { ledgers.delete(session); });
   ctx.on('session/event', (session, event) => {
+    if (event.type !== 'tool/result') {
+      // Only extend a known empty prefix. A gap or receipt still needs replay.
+      if (ledgers.get(session) === event.seq) ledgers.set(session, event.seq + 1);
+      return;
+    }
     // A post-execution rejection must not leave a provisional revision in the live cache.
-    if (event.type === 'tool/result' && ledgers.has(session) && failedResult(event) && updateCall(session.events, event))
+    if (ledgers.has(session) && failedToolResult(event.data) && updateCall(session, event))
       ledgers.delete(session);
   });
   ctx.effect(() => () => { ledgers = new WeakMap(); }, 'context-memory session ledgers');
@@ -99,10 +119,9 @@ export function createSessionLedger(ctx: Context) {
   function peekLedger(session: Session): EventLedger | undefined {
     const cached = ledgers.get(session);
     if (cached instanceof EventLedger) return cached;
-    const events = session.events;
-    if (cached === events.length) return undefined;
-    const ledger = rehydrateLedger(session, events, cached ?? 0);
-    ledgers.set(session, ledger ?? events.length);
+    if (cached === session.seq) return undefined;
+    const ledger = rehydrateLedger(session, cached ?? 0);
+    ledgers.set(session, ledger ?? session.seq);
     return ledger;
   }
 
@@ -147,13 +166,15 @@ export function summarizeEvents(ledger: EventLedger, {maxCancelled}: {maxCancell
   if (maxCancelled !== undefined && (!Number.isInteger(maxCancelled) || maxCancelled < 0)) {
     throw new RangeError('maxCancelled must be a non-negative integer');
   }
-  const {facts} = ledger.factView('current');
+  // Only the summary escapes. Avoid deep-freezing a second, temporary view.
+  const entries = ledger.history();
+  const {facts} = buildFactView(entries, ledger.sourcesMatch(), 'current');
   const pending = ledger.pending().map(({id, candidates, intent, question}) => ({pendingId: id, candidates, intent, question}));
   const events: EventSummary[] = [];
   if (facts.length === 0) return {events, pending};
 
   const labels = new Map<string, string>();
-  for (const {effect} of ledger.history()) {
+  for (const {effect} of entries) {
     if (effect?.kind === 'create') labels.set(effect.eventId, effect.label);
   }
 
@@ -170,9 +191,11 @@ export function summarizeEvents(ledger: EventLedger, {maxCancelled}: {maxCancell
     else grouped.set(fact.eventId, [fact]);
   }
   for (const [eventId, records] of grouped) {
-    const status = records.some(isCancelledStatus) ? 'cancelled' : 'active';
-    const revision = records.reduce((latest, fact) => Math.max(latest, fact.recordRevision), 0);
-    const sourceSeqs = [...new Set(records.flatMap(fact => fact.evidence.map(span => span.seq)))].sort((a, b) => a - b);
+    const status = isCancelledStatus(records[0]!) ? 'cancelled' : 'active';
+    const revision = records.at(-1)!.recordRevision;
+    const sources = new Set<number>();
+    for (const fact of records) for (const span of fact.evidence) sources.add(span.seq);
+    const sourceSeqs = [...sources].sort((a, b) => a - b);
     const attributes = status === 'active' ? {
       attributes: Object.fromEntries(records.filter(fact => fact.kind === 'attribute').map(fact => [fact.key, fact.value])),
     } : {};

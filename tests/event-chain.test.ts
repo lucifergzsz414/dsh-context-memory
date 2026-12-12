@@ -38,6 +38,57 @@ test('corrections append a chain without overwriting original claims or the DSH 
   assert.deepEqual(session.events, native);
 });
 
+test('projected revisions keep distinct attribute order, special keys and immutable history', () => {
+  const {ledger, say, create} = fixture();
+  create('class', '折纸课', '周二', say('虚构：折纸课周二在东馆。').span);
+  const moved = say('周五上课，标记为蓝色。').span;
+  ledger.apply(moved.seq, {decision: {kind: 'set', eventId: 'class', expectedRevision: 1,
+    changes: {when: '周五', ['__proto__']: '蓝色'}}, evidence: [moved]});
+  const previous = ledger.effectiveEvents()[0]!;
+  const kept = say('仍按这个安排。').span;
+  ledger.apply(kept.seq, {decision: {kind: 'unchanged', eventId: 'class', expectedRevision: 2}, evidence: [kept]});
+  const effective = ledger.effectiveEvents()[0]!, current = ledger.currentEvents()[0]!;
+  assert.deepEqual(Object.keys(current.attributes), ['when', 'place', '__proto__']);
+  assert.deepEqual(Object.keys(effective.attributes), ['place', 'when', '__proto__']);
+  assert.deepEqual(previous.history, [1, 2]);
+  for (const state of [effective, current]) {
+    assert.deepEqual(state.attributes, {place: '虚构东馆', when: '周五', ['__proto__']: '蓝色'});
+    assert.equal(state.revision, 2);
+    assert.deepEqual(state.history, [1, 2, 3]);
+    assert.ok(Object.isFrozen(state.history) && Object.isFrozen(state.attributes) && Object.isFrozen(state));
+  }
+});
+
+test('exact replay verifies registered sources without pinning the dialogue again', async t => {
+  const {ledger, say, create} = fixture();
+  const source = say('虚构：折纸课周二。');
+  create('fold', '折纸课', '周二', source.span);
+  const capture = t.mock.method(ledger, 'pinSourcesThrough');
+  const result = await processEventMessage(ledger, source.span.seq, {
+    retrieval: {async retrieve() {throw Error('unexpected retrieval');}},
+    interpretation: {async interpret() {throw Error('unexpected interpretation');}},
+  });
+  assert.equal(result.kind, 'already_processed');
+  assert.equal(capture.mock.callCount(), 0);
+});
+
+test('recent sources walk back only to the sixth dialogue and preserve the requested cutoff', () => {
+  const {session, say} = fixture();
+  const messages = Array.from({length: 12}, (_, i) => {
+    session.append('turn/start', {turn: i + 1});
+    return say('虚构消息 ' + i).event;
+  });
+  const reads: number[] = [];
+  const ledger = new EventLedger({id: session.id, seq: session.seq, eventAt(seq: number) {
+    reads.push(seq);
+    return session.events[seq];
+  }} as unknown as Session);
+  const recent = ledger.recentSources(messages[9]!.seq);
+  assert.deepEqual(recent, messages.slice(4, 10));
+  assert.ok(Object.isFrozen(recent));
+  assert.deepEqual(reads, Array.from({length: 11}, (_, i) => messages[9]!.seq - i));
+});
+
 test('cancellation and unchanged are distinct, and cancelled events are not silently revived', () => {
   const {ledger, say, create} = fixture();
   const first = say('虚构：陶艺课先安排周六。');
@@ -143,6 +194,10 @@ test('same-source opt-in writes multiple valid decisions and finds exact retries
 
   const later = say('虚构：今天的记录到此为止。');
   apply({decision: {kind: 'no_event'}, evidence: [later.span]}, later.event.seq);
+  assert.equal(ledger.recordForSource(change.event.seq), moved);
+  assert.equal(ledger.recordForSource(first.sourceSeq), first);
+  assert.equal(ledger.recordForSource(later.event.seq + 1), undefined);
+  assert.equal(apply(move), moved);
   assert.equal(apply(cancel), cancelled, 'an exact historical retry remains idempotent');
   assert.throws(() => apply({decision: {kind: 'no_event'}, evidence: [change.span]}), /source order/);
   assert.deepEqual(ledger.history().map(entry => entry.sourceSeq), [

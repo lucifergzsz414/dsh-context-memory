@@ -39,7 +39,9 @@ function main() {
     bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', plugin],
   }}};
   const patch = [
-    {id: 'tools', config: {mode: 'native'}},
+    // Replacing this config restores the 0.1 native default even if DSH_TOOLS_MODE is set.
+    // In 0.2 the base bundle mounts the native executor and tools.mode was removed.
+    {id: 'tools', config: {}},
     {id: 'session-persistence-jsonl', config: {root: join(profile, 'sessions')}},
     {id: 'storage-json', config: {root: join(profile, 'storages')}},
   ];

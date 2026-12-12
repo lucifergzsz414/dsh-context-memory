@@ -4,8 +4,14 @@ import { parseEventResponse } from './adapter-response.ts';
 import { array, integer, object, text } from './experiment-validation.ts';
 import type { materialBundle } from './minimal-material.ts';
 
+export function uniqueQuoteStart(original: string, quote: string): number {
+  const start = original.indexOf(quote);
+  if (start < 0 || original.indexOf(quote, start + 1) !== -1) throw Error('unique exact quote required');
+  return start;
+}
+
 /** Explicit quote-only protocol. Legacy coordinate responses are rejected, never repaired. */
-export function locateQuotedProposal(raw: unknown, bundle: ReturnType<typeof materialBundle>, ledger: EventLedger) {
+export function locateQuotedProposal(raw: unknown, bundle: Pick<ReturnType<typeof materialBundle>, 'current' | 'selectedOriginals' | 'linkedOriginals'>, ledger: EventLedger) {
   const data = object(raw, ['decision', 'evidence']);
   const supplied = new Map([bundle.current, ...bundle.selectedOriginals, ...bundle.linkedOriginals]
     .map(material => [material.seq, material]));
@@ -29,8 +35,7 @@ export function locateQuotedProposal(raw: unknown, bundle: ReturnType<typeof mat
     if (source.type !== 'user/message' || source.data.source.kind !== 'user') throw Error('quote source is not a user original');
     const original = source.data.content[blockIndex];
     if (original?.type !== 'text' || original.text !== block.text) throw Error('supplied quote block differs from original');
-    const start = block.text.indexOf(quote);
-    if (start < 0 || block.text.indexOf(quote, start + 1) !== -1) throw Error('unique exact quote required');
+    const start = uniqueQuoteStart(block.text, quote);
     const end = start + quote.length;
     locations.push({method: 'locally_located_exact_quote', sessionId, seq, blockIndex, start, end,
       sourceVersion: {...material.version}});

@@ -88,6 +88,54 @@ test('source changes across an adapter await return stale without committing a p
   }
 });
 
+test('a frozen event still has to be present at its original seq with the registered digest', () => {
+  const {events, ledger, say, apply} = fixture();
+  const span = say('虚构：雨伞在西柜。');
+  const native = Session.create(SessionId('fictional-frozen-source'));
+  const first = events[0]!;
+  assert.equal(first.type, 'user/message');
+  const original = native.append('user/message', first.data, {surfaceOp: 'append'});
+  events[0] = original;
+  const version = apply(span, {kind: 'no_event'}).sourceVersions[0]!;
+  assert.deepEqual(Object.keys(version), ['sessionId', 'seq', 'sha256']);
+  assert.equal(ledger.sourceMatches({...version, sha256: 'different'}), false);
+  assert.equal(ledger.sourceMatches({...version, sessionId: 'other'}), false);
+  events[0] = structuredClone(original);
+  assert.equal(ledger.sourceMatches(version), true, 'an equivalent replacement has the same content');
+  events[0] = Object.freeze({...original, time: original.time + 1});
+  assert.equal(ledger.sourceMatches(version), false);
+  assert.throws(() => ledger.assertSourcesCurrent(), /source version/);
+  events[0] = original;
+  ledger.assertSourcesCurrent();
+  events.length = 0;
+  assert.equal(ledger.sourceMatches(version), false);
+});
+
+test('shallow freezing or a frozen accessor does not hide in-place source drift', () => {
+  for (const accessor of [false, true]) {
+    const {events, ledger, say, apply} = fixture();
+    const span = say('虚构：蓝灯改期。');
+    const event = events[0]!;
+    assert.equal(event.type, 'user/message');
+    let text = span.quote;
+    const block = event.data.content[0]!;
+    assert.equal(block.type, 'text');
+    if (accessor) {
+      Object.defineProperty(block, 'text', {get: () => text});
+      Object.freeze(block);
+    }
+    Object.freeze(event.data.source);
+    Object.freeze(event.data.content);
+    Object.freeze(event.data);
+    Object.freeze(event);
+    const version = apply(span, {kind: 'no_event'}).sourceVersions[0]!;
+    text += '改写';
+    if (!accessor) block.text = text;
+    assert.equal(ledger.sourceMatches(version), false);
+    assert.throws(() => ledger.assertSourcesCurrent(), /source version/);
+  }
+});
+
 test('an older unregistered source cannot change during an await and acquire a fresh trusted version', async () => {
   const {events, ledger, say} = fixture();
   const older = say('虚构：星砂盒原在东架。');
@@ -102,6 +150,58 @@ test('an older unregistered source cannot change during an await and acquire a f
   });
   assert.equal(result.kind, 'stale');
   assert.equal(ledger.revision, 0);
+});
+
+test('an unregistered frozen original is checked in place even when the proposal does not cite it', async () => {
+  for (const change of ['replace', 'delete', 'equivalent']) {
+    const {events, ledger, say} = fixture();
+    say('虚构：星砂盒在东架。');
+    const original = events[0]!;
+    assert.equal(original.type, 'user/message');
+    const native = Session.create(SessionId('fictional-pinned-source'));
+    const frozen = native.append('user/message', original.data, {surfaceOp: 'append'});
+    events[0] = frozen;
+    const now = say('今天先这样。');
+    const result = await processEventMessage(ledger, now.seq, {
+      retrieval: {async retrieve({snapshot}) {
+        if (change === 'delete') delete events[0];
+        else events[0] = {...frozen, time: frozen.time + (change === 'replace' ? 1 : 0)};
+        return {snapshot, targets: [], hasMore: false};
+      }},
+      interpretation: {async interpret() {
+        assert.equal(change, 'equivalent');
+        return {decision: {kind: 'no_event'}, evidence: [now]};
+      }},
+    });
+    assert.equal(result.kind, change === 'equivalent' ? 'no_event' : 'stale');
+    assert.equal(ledger.revision, change === 'equivalent' ? 1 : 0);
+  }
+});
+
+test('pinning preserves the original digest through commit for immutable and mutable evidence', () => {
+  const {events, ledger, say, apply} = fixture();
+  const old = say('虚构：书签在北柜。');
+  const original = events[0]!;
+  assert.equal(original.type, 'user/message');
+  const native = Session.create(SessionId('fictional-pin-commit'));
+  events[0] = native.append('user/message', original.data, {surfaceOp: 'append'});
+  const other = say('花在窗边。');
+  apply(other, {kind: 'no_event'});
+  const now = say('书签移到南柜。');
+  const pins = ledger.pinSourcesThrough(now.seq);
+  const expected = ledger.sourceVersionsThrough(now.seq);
+  assert.ok(pins.intact());
+  const evidence = [old, other, now, old];
+  const exposed = pins.versionsFor(evidence);
+  assert.ok(Object.isFrozen(exposed));
+  assert.throws(() => { exposed[2]!.sha256 = 'changed'; }, TypeError);
+  events[0] = {...events[0]!, time: 42};
+  events[2]!.time++;
+  assert.equal(pins.intact(), false);
+  const versions = pins.versionsFor(evidence);
+  assert.deepEqual(versions, expected);
+  assert.throws(() => ledger.apply(now.seq, {decision: {kind: 'no_event'}, evidence}, 'complete', versions), /source version/);
+  assert.equal(ledger.revision, 1);
 });
 
 test('exhausted candidate pagination does not prevent an insufficient evidence decision', async () => {

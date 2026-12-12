@@ -5,11 +5,13 @@ import { object, text, array, integer } from './experiment-validation.ts';
 
 /** Exact user-origin records, not only records that made it into the derived ledger. */
 export function originalMaterials(ledger: EventLedger, throughSeq: number) {
-  return ledger.sourceVersionsThrough(throughSeq).flatMap(version => {
-    const event = ledger.source(version.seq);
-    return event.type === 'user/message' && event.data.source.kind === 'user'
-      ? [{sessionId: ledger.sessionId, seq: event.seq, version, event: structuredClone(event)}] : [];
-  });
+  return ledger.sourceVersionsThrough(throughSeq).flatMap(version => originalMaterial(ledger, version.seq, version) ?? []);
+}
+
+export function originalMaterial(ledger: EventLedger, seq: number, version = ledger.sourceVersion(seq)) {
+  const event = ledger.source(seq);
+  if (event.type === 'user/message' && event.data.source.kind === 'user')
+    return {sessionId: ledger.sessionId, seq, version, event: structuredClone(event)};
 }
 export type OriginalMaterial = ReturnType<typeof originalMaterials>[number];
 export function parseOriginalSelection(raw: unknown, snapshot: ProcessingSnapshot, originals: readonly OriginalMaterial[]) {

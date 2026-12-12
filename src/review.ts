@@ -1,6 +1,6 @@
 import type { CommandResult } from '@deepseek-ai/dsh-commands';
 import type { Session } from '@deepseek-ai/dsh-session';
-import { dialogueSnapshot } from './originals.ts';
+import { eventAt, isDialogue, type DialogueEvent } from './originals.ts';
 
 export function reviewOriginals(session: Session, rawInput: string): CommandResult {
   const match = /^--at (0|[1-9][0-9]*) --offset (0|[1-9][0-9]*)$/u.exec(rawInput.trim());
@@ -10,14 +10,21 @@ export function reviewOriginals(session: Session, rawInput: string): CommandResu
   if (!Number.isSafeInteger(snapshotSeq) || snapshotSeq >= session.seq || !Number.isSafeInteger(offset)) {
     return { kind: 'error', text: '快照编号或偏移超出当前会话有效范围。' };
   }
-  const originals = dialogueSnapshot(session, snapshotSeq);
-  if (offset > originals.length) return { kind: 'error', text: '偏移超过快照中的原始对话数量。' };
-  const page = originals.slice(offset, offset + 5);
-  const hasMoreOriginals = offset + page.length < originals.length;
+  // Count the fixed prefix, retaining only the requested page.
+  let totalDialogueCount = 0;
+  const page: DialogueEvent[] = [];
+  for (let i = 0; i <= snapshotSeq; i++) {
+    const event = eventAt(session, i);
+    if (!event || !isDialogue(event)) continue;
+    if (totalDialogueCount >= offset && page.length < 5) page.push(event);
+    totalDialogueCount++;
+  }
+  if (offset > totalDialogueCount) return { kind: 'error', text: '偏移超过快照中的原始对话数量。' };
+  const hasMoreOriginals = offset + page.length < totalDialogueCount;
   return { kind: 'success', text: JSON.stringify({
     sessionId: session.id, snapshotSeq, method: 'unfiltered-original-review-v1',
     reviewScope: 'current-session-user-assistant-events-all-content-blocks',
-    totalDialogueCount: originals.length, inspectedLogEventCount: snapshotSeq + 1,
+    totalDialogueCount, inspectedLogEventCount: snapshotSeq + 1,
     offset, count: page.length, events: page, priorPagesRequired: offset > 0,
     hasMoreOriginals,
     nextCommand: hasMoreOriginals

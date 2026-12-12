@@ -8,6 +8,7 @@ import { createAssistantMessage, createToolResultMessage, createUserMessage, Too
 import Sessions, {Session, SessionId, type SessionEvent} from '@deepseek-ai/dsh-session';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import * as memory from '../src/index.ts';
+import { readPromptFacts } from './prompt-facts.ts';
 import type {PluginToolDefinition} from '../src/plugin-tools.ts';
 import type {summarizeEvents} from '../src/session-ledger.ts';
 
@@ -36,7 +37,7 @@ async function boot(archivePath: string) {
     const agent = {session} as NonNullable<Parameters<SystemPrompt['assemble']>[0]>['agent'];
     const prompt = await ctx.systemPrompt.assemble({agent, scope: agent});
     const facts = prompt.contexts.find(item => item.name === 'context-memory:facts');
-    return facts ? JSON.parse(facts.text) as State : {events: [], pending: []};
+    return facts ? readPromptFacts(facts.text) : {events: [], pending: []};
   }
   function open(id: SessionId, seed?: SessionEvent[]) {
     const session = Session.create(id, seed);

@@ -100,6 +100,44 @@ test('Unicode, English casing and one-character Chinese queries work without rew
   assert.ok((await search('/context-search 伞')).candidates.some((e: {seq: number}) => e.seq === second.seq));
 });
 
+test('literal and compatibility forms share search features across punctuation and case', async t => {
+  const {session, search} = await setup(t);
+  const literal = append(session, '借阅《book》，第12期。');
+  const mixed = append(session, '借阅《ＢＯＯＫ》，第⑫期。');
+  const upper = append(session, '借阅《BOOK》，第12期。');
+  append(session, '借阅《booklet》，第120期。');
+  const result = await search('/context-search Book，１２');
+  assert.deepEqual(result.candidates.map((c: {seq: number}) => c.seq), [upper.seq, mixed.seq, literal.seq]);
+  for (const hit of result.candidates) assert.deepEqual(hit.matchedFeatures, ['book', '12']);
+  assert.deepEqual(result.evidence[1], mixed);
+});
+
+test('mixed clues preserve word boundaries, query order and per-message document frequency', async (t) => {
+  const { session, search } = await setup(t);
+  const first = append(session, '𠮷木ＡＲＴ木 𠮷木');
+  const second = append(session, 'cart 𠮷木');
+  append(session, 'art2');
+  append(session, '！？');
+  const result = await search('/context-search ART 𠮷 𠮷木');
+  assert.equal(result.searchableDialogueCount, 3);
+  assert.equal(result.candidatesTotal, 2);
+  const [a, b] = result.candidates;
+  assert.equal(a.seq, first.seq);
+  assert.deepEqual(a.matchedFeatures, ['art', '𠮷', '𠮷木']);
+  assert.equal(b.seq, second.seq);
+  assert.deepEqual(b.matchedFeatures, ['𠮷', '𠮷木']);
+  assert.equal(a.score, Math.log(1 + 3.5 / 1.5) + Math.log(2) + Math.log(2));
+  assert.equal(b.score, 2 * Math.log(2));
+});
+
+test('a long query still matches overlapping Han pairs at both ends of the clue', async (t) => {
+  const { session, search } = await setup(t);
+  const clue = Array.from({length: 2048}, (_, i) => String.fromCodePoint(0x4e00 + i)).join('');
+  append(session, clue.slice(-2) + ' ' + clue.slice(0, 3));
+  const result = await search('/context-search ' + clue);
+  assert.deepEqual(result.candidates[0].matchedFeatures, [clue.slice(0, 2), clue.slice(1, 3), clue.slice(-2)]);
+});
+
 test('native command records are excluded and original model-visible messages do not change', async (t) => {
   const { session, search } = await setup(t);
   append(session, '虚构：自行车停在南门。');
@@ -159,12 +197,17 @@ test('empty dialogue and multi-block text are searched without clipping or cross
   const source = session.append('user/message', {
     ...base, id: 'fictional-multiblock' as typeof base.id,
     content: [{ type: 'text', text: '青' }, { type: 'text', text: '铜' },
-      { type: 'text', text: '虚构长消息。'.repeat(3000) + '银杏钥匙放在东边。' }],
+      { type: 'text', text: '虚构长消息。'.repeat(3000) + '银杏钥匙放在东边。' },
+      { type: 'text', text: '再说一遍，银杏。' }],
   }, { surfaceOp: 'append' });
   session.append('user/message', { ...base, id: 'fictional-empty' as typeof base.id, content: [] }, { surfaceOp: 'append' });
   const result = await search('/context-search 银杏钥匙');
   assert.deepEqual(result.evidence.find((e: {seq: number}) => e.seq === source.seq), source);
   assert.equal(result.scannedDialogueCount, 3);
   assert.equal(result.searchableDialogueCount, 2);
+  const repeated = await search('/context-search 银杏');
+  assert.equal(repeated.candidatesTotal, 1);
+  assert.deepEqual(repeated.candidates[0].matchedFeatures, ['银杏']);
+  assert.equal(repeated.candidates[0].score, Math.log(1 + 2.5 / 1.5));
   assert.equal((await search('/context-search 青铜')).candidatesTotal, 0);
 });

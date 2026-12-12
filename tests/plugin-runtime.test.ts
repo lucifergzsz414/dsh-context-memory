@@ -7,7 +7,9 @@ import Sessions, { Session, SessionId, type SessionEvent } from '@deepseek-ai/ds
 import SystemPrompt, { renderContextSections, renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt';
 import type { FactView, PendingClarification } from '../src/memory-contracts.ts';
 import type { PluginToolDefinition } from '../src/plugin-tools.ts';
+import { createSessionLedger } from '../src/session-ledger.ts';
 import * as plugin from '../src/index.ts';
+import { readPromptFacts } from './prompt-facts.ts';
 
 const SEARCH = 'context_search_originals';
 const READ = 'context_read_originals';
@@ -17,12 +19,7 @@ const FACTS = 'context-memory:facts';
 const commands = ['context-history', 'context-search', 'context-review', 'context-events'];
 
 type TestAgent = Parameters<Commands['execute']>[0];
-type FactSummary = {
-  events: {eventId: string; label: string; revision: number; status: 'active' | 'cancelled';
-    attributes?: Record<string, string>; sourceSeqs: number[]}[];
-  pending: {pendingId: string; candidates: {eventId: string; expectedRevision: number}[];
-    intent: {kind: string; changes?: Record<string, string>}; question: string}[];
-};
+type FactSummary = ReturnType<typeof readPromptFacts>;
 type EventView = {factView: FactView; pending: PendingClarification[]};
 type SearchPage = {
   candidates: {seq: number; score: number; matchedFeatures: string[]}[];
@@ -61,12 +58,17 @@ class FixtureTools {
     const content = definition.output.render(args, value);
     assert.equal(content.length, 1);
     assert.equal(content[0]?.type, 'text');
-    return {value: JSON.parse(content[0]!.text) as unknown, content,
+    const visible = JSON.parse(content[0]!.text);
+    if (name !== UPDATE) assert.deepEqual(visible, value);
+    return {value, visible, content,
       meta: definition.output.presentationMeta?.(args, value)};
   }
 
   async call<T>(name: string, args: unknown, agent?: TestAgent): Promise<T> {
-    return (await this.dispatch(name, args, agent)).value as T;
+    const {value} = await this.dispatch(name, args, agent);
+    if (name !== UPDATE) return value as T;
+    const {events, pending} = value as FactSummary;
+    return {events, pending} as T;
   }
 }
 
@@ -119,7 +121,7 @@ async function assembly(ctx: Context, agent: TestAgent) {
 
 async function summary(ctx: Context, agent: TestAgent): Promise<FactSummary | undefined> {
   const context = renderContextSections(await assembly(ctx, agent)).find(entry => entry.name === FACTS);
-  return context ? JSON.parse(context.text) as FactSummary : undefined;
+  return context ? readPromptFacts(context.text) : undefined;
 }
 
 async function host(t: TestContext) {
@@ -205,6 +207,7 @@ test('optional services attach in either order and guidance follows tool availab
       assert.ok(guidance);
       const lines = guidance.split('\n');
       assert.equal(lines.length, 4);
+      assert.match(lines[0]!, /context_search_originals.*原话.*更正.*取消.*再用 context_read_originals/u);
       assert.match(lines[1]!, /本轮用户原话.*可省略 seq/u);
       assert.match(lines[2]!, /先用 context_update_event 登记 ambiguous.*再.*中立追问/u);
       assert.equal(lines[3], '只记录原话明确陈述的属性，不声称已执行工具未做的提醒或外部动作。按原话核对事实视图。');
@@ -291,6 +294,45 @@ test('native tools drive a quoted event lifecycle and synchronize prompt facts w
   await assert.rejects(update(tools, agent, revive,
     {kind: 'set', eventId: 'alpha', expectedRevision: alpha.revision, changes: {when: '周一'}}), /cancelled|取消/i);
   assert.deepEqual(await summary(ctx, agent), retired);
+});
+
+test('rendered update receipts show the affected state without repeating the whole ledger', async t => {
+  const {ctx, tools} = await host(t);
+  const session = ctx.sessions.create(SessionId('fictional-focused-receipts'));
+  const agent = agentFor(session);
+  const dispatch = (line: string, decision: object) => tools.dispatch(UPDATE, updateArgs(say(session, line), decision), agent);
+  const first = await create(tools, agent, 'a', '甲灯{{活动}}', '周一', '北厅');
+  assert.deepEqual(await summary(ctx, agent), first);
+  await create(tools, agent, 'b', '乙灯', '周二', '东厅');
+  const third = await create(tools, agent, 'c', '丙灯', '周三', '西厅');
+  assert.deepEqual(await summary(ctx, agent), third);
+  const candidates = [{eventId: 'a', expectedRevision: 1}, {eventId: 'c', expectedRevision: 3}];
+  const ask = await dispatch('虚构：那场改到周日。', {kind: 'ambiguous', candidates,
+    intent: {kind: 'set', changes: {when: '周日'}}, question: '甲灯还是丙灯？'});
+  const full = ask.value as FactSummary;
+  assert.deepEqual(full.events, third.events);
+  assert.deepEqual(full.pending[0]?.candidates, candidates);
+  assert.deepEqual(ask.visible, {events: [full.events[0], full.events[2]], pending: full.pending, otherEventCount: 1});
+  const idle = await dispatch('虚构：随便聊聊。', {kind: 'no_event'});
+  assert.deepEqual(idle.visible, {events: [], pending: full.pending, otherEventCount: 3});
+  const resolved = await dispatch('虚构：改的是甲灯。', {kind: 'resolve', pendingId: full.pending[0]!.pendingId, eventId: 'a'});
+  const selected = (resolved.value as FactSummary).events[0]!;
+  assert.equal(selected.attributes?.when, '周日');
+  assert.deepEqual(resolved.visible, {events: [selected], pending: [], otherEventCount: 2});
+  const move = say(session, '虚构：甲灯挪到南厅。');
+  const args = {...updateArgs(move, {kind: 'set', eventId: 'a', expectedRevision: selected.revision,
+    changes: {place: '南厅'}}), sourceSeq: move.seq};
+  const moved = await tools.dispatch(UPDATE, args, agent);
+  const current = (moved.value as FactSummary).events[0]!;
+  assert.deepEqual(moved.visible, {events: [current], pending: [], otherEventCount: 2});
+  const cancel = await dispatch('虚构：取消甲灯。', {kind: 'cancel', eventId: 'a', expectedRevision: current.revision});
+  const retired = (cancel.value as FactSummary).events.find(e => e.eventId === 'a')!;
+  assert.equal(retired.status, 'cancelled');
+  assert.deepEqual(cancel.visible, {events: [retired], pending: [], otherEventCount: 2});
+  const replayed = await tools.dispatch(UPDATE, args, agent);
+  assert.deepEqual(replayed.visible, cancel.visible, 'repeating an old decision must not display the retired place');
+  assert.deepEqual(replayed.meta, moved.meta);
+  assert.deepEqual((await summary(ctx, agent))?.events, (cancel.value as FactSummary).events);
 });
 
 test('prompt facts retain all active and pending items and only the five most recent cancellations', async t => {
@@ -442,6 +484,26 @@ test('model tools recover compact human dialogue after surface replacement and s
   assert.deepEqual((await slash<{events: SessionEvent[]}>(ctx, agent, review.nextCommand)).events, [assistant]);
 });
 
+test('after each append a reverse page reads only five originals and one lookahead on a point-read host', async t => {
+  const {ctx, tools} = await host(t);
+  const session = ctx.sessions.create(SessionId('fictional-appending'));
+  const events = Array.from({length: 40}, (_, i) => say(session, '虚构原话 ' + i));
+  const reads: number[] = [];
+  const agent = agentFor({
+    id: session.id, get seq() { return events.length; },
+    eventAt(seq: number) { reads.push(seq); return events[seq]; },
+  } as unknown as Session);
+  for (const line of ['虚构：蓝灯移到北厅。', '虚构：现在改到西厅。']) {
+    events.push(say(session, line));
+    reads.length = 0;
+    const page = await tools.call<ReadPage>(READ, {fromEnd: true, limit: 5}, agent);
+    assert.deepEqual(page.events.map(e => e.seq), events.slice(-5).map(e => e.seq));
+    assert.equal(page.events.at(-1)?.blocks[0]?.text, line);
+    assert.equal(page.nextOffset, 5);
+    assert.deepEqual(reads, events.slice(-6).reverse().map(e => e.seq));
+  }
+});
+
 test('55 fictional turns support multi-query ranking, role filtering, and chronological pages from the end', async t => {
   const {ctx, tools} = await host(t);
   const agent = agentFor(ctx.sessions.create(SessionId('fictional-long-retrieval')));
@@ -464,6 +526,13 @@ test('55 fictional turns support multi-query ranking, role filtering, and chrono
   const newest = await tools.call<SearchPage>(SEARCH, {...args, order: 'recent'}, agent);
   assert.deepEqual(newest.candidates.map(c => c.seq), [54, 48, 42, 36, 30].map(i => users[i]));
   assert.ok(newest.evidence.every(e => users.includes(e.seq)));
+  const seqs = newest.candidates.map(c => c.seq);
+  const direct = await tools.call<ReadPage>(READ, {seqs}, agent);
+  assert.deepEqual(direct.events.map(e => e.seq), seqs);
+  for (const {seq, role, blocks} of direct.events) {
+    assert.equal(role, 'user');
+    assert.deepEqual(newest.evidence.filter(e => e.seq === seq), blocks.map(block => ({seq, ...block})));
+  }
   const earlier = await tools.call<SearchPage>(SEARCH, {...args, order: 'recent', offset: newest.nextOffset}, agent);
   assert.deepEqual(earlier.candidates.map(c => c.seq), [24, 18, 12, 6, 1].map(i => users[i]));
   const assistants = await tools.call<SearchPage>(SEARCH, {query: 'coral', role: 'assistant', order: 'recent'}, agent);
@@ -479,6 +548,11 @@ test('55 fictional turns support multi-query ranking, role filtering, and chrono
   const tail = await tools.call<ReadPage>(READ, {fromEnd: true, offset: 108, limit: 5}, agent);
   assert.deepEqual(tail.events.map(e => e.seq), dialogue.slice(0, 2));
   assert.equal(tail.nextOffset, null);
+  for (const fromEnd of [false, true]) {
+    assert.deepEqual(await tools.call(READ, {fromEnd, offset: dialogue.length}, agent),
+      {events: [], hasMoreOriginals: false, nextOffset: null});
+    await assert.rejects(tools.call(READ, {fromEnd, offset: dialogue.length + 1}, agent), /offset/);
+  }
   const window = await tools.call<ReadPage>(READ, {aroundSeq: dialogue[55]}, agent);
   assert.deepEqual(window.events.map(e => e.seq), dialogue.slice(53, 58));
   for (const invalid of [{}, {queries: []}, {queries: [' ']}, {queries: Array(7).fill('x')},
@@ -569,7 +643,8 @@ async function loggedUpdates(tools: FixtureTools, agent: TestAgent, turn: number
     const args = updateArgs(event, decision);
     const call = appendUpdateCall(session, turn, args);
     const result = await tools.dispatch(UPDATE, args, agent);
-    assert.deepEqual(Object.keys(result.value as object).sort(), ['events', 'pending']);
+    assert.deepEqual(Object.keys(result.value as object).sort(), ['entry', 'events', 'pending']);
+    assert.equal(Object.hasOwn(result.visible, 'entry'), false);
     assert.ok(result.meta && typeof result.meta === 'object' && !Array.isArray(result.meta));
     const meta = result.meta as Record<string, ToolResultMeta>;
     assert.equal(meta.kind, 'context-memory/entry-v1');
@@ -609,10 +684,10 @@ test('omitted evidence seq binds to the update source and concrete spans survive
   appendUpdateResult(session, oldCall, oldResult.content, oldResult.meta as ToolResultMeta);
 
   const decision = {kind: 'create', eventId: 'alpha', label: '甲灯', attributes: {place: '蓝桥'}};
-  const args = {decision, evidence: [{quote: newQuote}, {seq: older.seq, quote: oldQuote}]};
+  const args = {decision, evidence: [{quote: newQuote}, {seq: older.seq, quote: oldQuote}, {quote: '🧭'}]};
   const call = appendUpdateCall(session, 1, args);
   const result = await tools.dispatch(UPDATE, args, agent);
-  const evidence = [span(current.seq, newText, newQuote), span(older.seq, oldText, oldQuote)];
+  const evidence = [span(current.seq, newText, newQuote), span(older.seq, oldText, oldQuote), span(current.seq, newText, '🧭')];
   assert.deepEqual(result.meta, {kind: 'context-memory/entry-v1', sourceSeq: current.seq, proposal: {decision, evidence}});
   appendUpdateResult(session, call, result.content, result.meta as ToolResultMeta);
   finishLoggedTurn(session, 1);
@@ -702,6 +777,46 @@ test('native result metadata restores the full ledger and a fork remaps provenan
   for (const record of [...forkView.factView.facts, ...forkView.pending]) {
     assert.ok(record.evidence.every(span => span.sessionId === fork.id));
   }
+
+  const check = say(restored, '虚构：甲灯依旧取消，乙灯改在东台。');
+  await update(next.tools, restoredAgent, check, {kind: 'unchanged', eventId: 'alpha', expectedRevision: 5});
+  await assert.rejects(update(next.tools, restoredAgent, check,
+    {kind: 'set', eventId: 'alpha', expectedRevision: 5, changes: {place: '东台'}}), /cancelled/);
+  await assert.rejects(update(next.tools, restoredAgent, check,
+    {kind: 'create', eventId: 'alpha', label: '甲灯', attributes: {place: '东台'}}), /duplicate/);
+  await assert.rejects(update(next.tools, restoredAgent, check,
+    {kind: 'set', eventId: 'beta', expectedRevision: 4, changes: {place: '东台'}}), /stale/);
+  const changed = await update(next.tools, restoredAgent, check,
+    {kind: 'set', eventId: 'beta', expectedRevision: 6, changes: {place: '东台'}});
+  assert.equal(changed.events.find(item => item.eventId === 'beta')?.attributes?.place, '东台');
+});
+
+test('recovery checks every quote for content, user origin, cutoff and exact offsets', async t => {
+  const {ctx} = await host(t);
+  for (const kind of ['blank', 'plugin', 'future', 'second-offset', 'second-repeated']) {
+    const session = Session.create(SessionId('fictional-invalid-span-' + kind));
+    const current = beginLoggedUpdate(session, 1, '甲 灯灯');
+    const other = session.append('user/message', {
+      ...current.data, id: 'fictional-extra' as never,
+      source: kind === 'plugin' ? {kind: 'plugin', plugin: 'fixture-memory-context'} : {kind: 'user'},
+      content: [{type: 'text', text: '乙灯'}],
+    }, {surfaceOp: 'append'});
+    const seq = kind === 'plugin' ? other.seq : current.seq;
+    const span = (seq: number, quote: string, start = 0) =>
+      ({sessionId: session.id, seq, blockIndex: 0, quote, start, end: start + quote.length});
+    const evidence = {
+      blank: [span(seq, ' ', 1)], plugin: [span(seq, '乙灯')],
+      future: [span(seq, '甲'), span(other.seq, '乙灯')],
+      'second-offset': [span(seq, '甲'), span(seq, '灯灯', 1)],
+      'second-repeated': [span(seq, '甲'), span(seq, '灯', 2)],
+    }[kind]!;
+    const call = appendUpdateCall(session, 1, {sourceSeq: seq});
+    appendUpdateResult(session, call, [{type: 'text', text: '{}'}], {
+      kind: 'context-memory/entry-v1', sourceSeq: seq, proposal: {decision: {kind: 'no_event'}, evidence},
+    });
+    finishLoggedTurn(session, 1);
+    assert.throws(() => createSessionLedger(ctx).peekLedger(session), /invalid context-memory entry/);
+  }
 });
 
 test('invalid recovery metadata fails closed, while errored tool results are excluded', async t => {
@@ -729,6 +844,97 @@ test('invalid recovery metadata fails closed, while errored tool results are exc
   const ignored = recovery('failed', malformed, {error: {name: 'ToolError', code: 'FICTIONAL_INVALID_UPDATE'}});
   assert.deepEqual((await eventView(ctx, ignored)).factView.facts, []);
   assert.equal(await summary(ctx, ignored), undefined);
+});
+
+test('method-based session logs recover owned receipts, ignore failed tool-role results and preserve fork provenance', async t => {
+  const {ctx, tools} = await host(t);
+  const source = ctx.sessions.create(SessionId('fictional-method-log'));
+  const create = (id: string) => ({kind: 'create', eventId: id, label: id, attributes: {when: '周三'}});
+  await loggedUpdates(tools, agentFor(source), 1, '虚构：甲灯周三。', create('甲灯'));
+  await loggedUpdates(tools, agentFor(source), 2, '虚构：乙灯周三。', create('乙灯'));
+  const lastResult = source.events.filter(e => e.type === 'tool/result').at(-1)!;
+  const events = source.events.map(event => {
+    if (event.type !== 'tool/result') return event;
+    const old = event.data.message;
+    const message = {id: old.id, role: 'tool', source: old.source, toolCallId: old.source.callId,
+      content: old.content[0].content, isError: event.seq === lastResult.seq};
+    return {...event, data: {...event.data, message}};
+  });
+  let snapshots = 0;
+  const restored = (id: Session['id'], inherited = 0) => agentFor({
+    id, seq: events.length, firstLiveSeq: events.length,
+    eventAt: (n: number) => events[n],
+    snapshotEvents: (from: number, to: number) => { snapshots++; return events.slice(from, to); },
+    isOwnSeq: (n: number) => n >= inherited && n < events.length,
+  } as unknown as Session);
+  const agent = restored(source.id);
+  const view = await summary(ctx, agent);
+  assert.deepEqual(view?.events.map(e => e.eventId), ['甲灯']);
+  const older = events.find(e => e.type === 'user/message')!;
+  const readsBefore = snapshots;
+  await tools.call(READ, {fromEnd: true, limit: 1}, agent);
+  await tools.call(READ, {aroundSeq: older.seq, window: 1}, agent);
+  assert.equal(snapshots, readsBefore, 'reading a page or a window must not materialize the full log');
+  await tools.call(UPDATE, {decision: {kind: 'no_event'}, evidence: [{quote: '乙灯'}, {seq: older.seq, quote: '甲灯'}]}, agent);
+  assert.equal(snapshots, readsBefore, 'locating explicit quotes must not materialize the full log');
+  const fork = await summary(ctx, restored(SessionId('fictional-child'), events.length));
+  assert.deepEqual(fork, view);
+  await assert.rejects(assembly(ctx, restored(SessionId('fictional-unrelated'))), /quote session does not match/);
+});
+
+test('an empty ledger follows published messages without snapshotting and still finds the next receipt', async t => {
+  const {ctx, tools} = await host(t);
+  const session = ctx.sessions.create(SessionId('fictional-empty-ledger'));
+  const store = createSessionLedger(ctx);
+  const snapshots = t.mock.getter(session, 'events');
+  assert.equal(store.peekLedger(session), undefined);
+  say(session, '虚构：今天随便聊聊。');
+  const before = snapshots.mock.callCount();
+  assert.equal(store.peekLedger(session), undefined);
+  assert.equal(snapshots.mock.callCount(), before);
+  await loggedUpdates(tools, agentFor(session), 1, '虚构：蓝灯在东厅。',
+    {kind: 'create', eventId: 'lamp', label: '蓝灯', attributes: {place: '东厅'}});
+  say(session, '虚构：后来又闲聊了一句。');
+  assert.equal(store.peekLedger(session)?.currentEvents()[0]?.attributes.place, '东厅');
+});
+
+test('cold replay checks each source at the commit boundary and never publishes a failed batch', async t => {
+  const {ctx, tools} = await host(t);
+  const session = ctx.sessions.create(SessionId('fictional-replay-boundary'));
+  for (let turn = 1; turn <= 8; turn++) {
+    await loggedUpdates(tools, agentFor(session), turn, `虚构：甲灯在${turn}号厅。`, turn === 1
+      ? {kind: 'create', eventId: 'alpha', label: '甲灯', attributes: {hall: '1'}}
+      : {kind: 'set', eventId: 'alpha', expectedRevision: turn - 1, changes: {hall: String(turn)}});
+  }
+  const events = [...session.events];
+  const users = events.filter(e => e.type === 'user/message');
+  const first = users[0]!, last = users.at(-1)!;
+  const changed = {...first, data: {...first.data, content: [{type: 'text' as const, text: '虚构：已改写。'}]}};
+  let tamper = true, firstReads = 0, lastReads = 0;
+  const restored = {
+    id: session.id, seq: events.length,
+    eventAt(seq: number) {
+      if (seq === first.seq) firstReads++;
+      if (seq === last.seq) {
+        lastReads++;
+        if (tamper) events[first.seq] = changed;
+      }
+      return events[seq];
+    },
+    snapshotEvents: () => events.slice(),
+    isOwnSeq: () => true,
+  } as unknown as Session;
+  const store = createSessionLedger(ctx);
+  assert.throws(() => store.peekLedger(restored), /source version changed/);
+  tamper = false;
+  events[first.seq] = first;
+  firstReads = lastReads = 0;
+  const ledger = store.peekLedger(restored)!;
+  assert.equal(ledger.revision, users.length);
+  assert.equal(firstReads, lastReads, 'later updates must not rescan earlier originals');
+  assert.equal(ledger.currentEvents()[0]?.attributes.hall, '8');
+  events[first.seq] = changed;
+  assert.throws(() => ledger.apply(last.seq, ledger.history().at(-1)!.proposal), /source version changed/);
 });
 
 test('an errored native result discards the provisional in-memory write', async t => {

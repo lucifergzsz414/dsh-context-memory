@@ -1,6 +1,6 @@
 import type { Session } from '@deepseek-ai/dsh-session';
 import { array, fields, integer, object, text } from './experiment-validation.ts';
-import { dialogueSnapshot, isDialogue, type DialogueEvent } from './originals.ts';
+import { eventAt, isDialogue, type DialogueEvent } from './originals.ts';
 import { searchOriginals, searchQueries } from './search.ts';
 import type { CrossSessionArchive } from './cross-session-archive.ts';
 import type { LedgerEntry } from './memory-contracts.ts';
@@ -78,17 +78,34 @@ function isTextOriginal(event: DialogueEvent): boolean {
 }
 
 function textBlocks(event: DialogueEvent) {
-  return dialogueMessage(event).content.flatMap((block, blockIndex) =>
-    block.type === 'text' && block.text.length > 0 ? [{blockIndex, text: block.text}] : []);
+  const {content} = dialogueMessage(event);
+  const blocks: {blockIndex: number; text: string}[] = [];
+  for (let blockIndex = 0; blockIndex < content.length; blockIndex++) {
+    const block = content[blockIndex]!;
+    if (block.type === 'text' && block.text.length) blocks.push({blockIndex, text: block.text});
+  }
+  return blocks;
 }
 
 function compactOriginal(event: DialogueEvent) {
   return {seq: event.seq, role: dialogueMessage(event).role, blocks: textBlocks(event)};
 }
 
+function readFrom(session: Session, start: number, direction: 1 | -1, count: number, skip = 0) {
+  const page: DialogueEvent[] = [];
+  for (let i = start; i >= 0 && i < session.seq && page.length < count; i += direction) {
+    const event = eventAt(session, i);
+    if (!event || !isDialogue(event) || !isTextOriginal(event)) continue;
+    if (skip) skip--;
+    else page.push(event);
+  }
+  if (skip) throw Error('offset 超过原始对话范围。');
+  return page;
+}
+
 const searchTool: PluginToolDefinition = {
   name: pluginToolNames[0],
-  description: '用 query 或 queries 检索当前会话原话，可按 role 筛选。order=recent 时最近命中优先，nextOffset 可继续翻页。',
+  description: '用 query 或 queries 查本会话原话。查用户用 role=user，翻页用 offset=nextOffset。',
   parameters: closed({...queryFields, role: {type: 'string', enum: ['user', 'assistant']},
     order: {type: 'string', enum: ['relevance', 'recent']}, offset: seqSchema}, []),
   output: output({
@@ -119,7 +136,7 @@ const searchTool: PluginToolDefinition = {
 
 const readTool: PluginToolDefinition = {
   name: pluginToolNames[1],
-  description: '按 seqs 精确回读、以 aroundSeq 为中心读前后各 window 条，或用 offset、limit 分页。fromEnd=true 从最新原话向前翻页。',
+  description: '读指定 seqs、aroundSeq 前后各 window 条，或用 offset 和 limit 分页（fromEnd 从末尾翻）。',
   parameters: closed({seqs: {type: 'array', items: seqSchema, maxItems: 20}, aroundSeq: seqSchema,
     window: {type: 'integer', minimum: 1, maximum: 5}, offset: seqSchema,
     limit: {type: 'integer', minimum: 1, maximum: 20}, fromEnd: {type: 'boolean'}}, []),
@@ -136,32 +153,33 @@ const readTool: PluginToolDefinition = {
       const seqs = array(args.seqs).map(seq);
       if (seqs.length > 20) throw Error('每次最多读取 20 条原话。');
       const events = seqs.map(index => {
-        const event = session.events[index];
+        const event = eventAt(session, index);
         if (!event || !isDialogue(event) || !isTextOriginal(event)) throw Error(`当前会话找不到 seq=${index} 的原始对话文本。`);
         return compactOriginal(event);
       });
       return {events, hasMoreOriginals: false, nextOffset: null};
     }
-    const originals = dialogueSnapshot(session, session.seq - 1).filter(isTextOriginal);
     if (Object.hasOwn(args, 'aroundSeq')) {
       fields(args, ['aroundSeq'], ['window']);
       const center = seq(args.aroundSeq);
       const radius = Object.hasOwn(args, 'window') ? integer(args.window, 1, 5) : 2;
-      const index = originals.findIndex(event => event.seq === center);
-      if (index < 0) throw Error(`当前会话找不到 seq=${center} 的原始对话文本。`);
-      const events = originals.slice(Math.max(0, index - radius), index + radius + 1).map(compactOriginal);
+      const anchor = eventAt(session, center);
+      if (!anchor || !isDialogue(anchor) || !isTextOriginal(anchor)) throw Error(`当前会话找不到 seq=${center} 的原始对话文本。`);
+      const before = readFrom(session, center - 1, -1, radius).reverse();
+      const after = readFrom(session, center + 1, 1, radius);
+      const events = [...before, anchor, ...after].map(compactOriginal);
       return {events, hasMoreOriginals: false, nextOffset: null};
     }
     fields(args, [], ['offset', 'limit', 'fromEnd']);
     const offset = Object.hasOwn(args, 'offset') ? seq(args.offset) : 0;
     const limit = Object.hasOwn(args, 'limit') ? integer(args.limit, 1, 20) : 5;
     if (Object.hasOwn(args, 'fromEnd') && typeof args.fromEnd !== 'boolean') throw Error('fromEnd 需要布尔值。');
-    if (offset > originals.length) throw Error('offset 超过原始对话范围。');
-    const end = args.fromEnd ? originals.length - offset : offset + limit;
-    const events = originals.slice(Math.max(0, end - limit), end).map(compactOriginal);
-    const next = offset + events.length;
-    const hasMoreOriginals = next < originals.length;
-    return {events, hasMoreOriginals, nextOffset: hasMoreOriginals ? next : null};
+    const page = args.fromEnd ? readFrom(session, session.seq - 1, -1, limit + 1, offset)
+      : readFrom(session, 0, 1, limit + 1, offset);
+    const hasMoreOriginals = page.length > limit;
+    if (hasMoreOriginals) page.pop();
+    if (args.fromEnd) page.reverse();
+    return {events: page.map(compactOriginal), hasMoreOriginals, nextOffset: hasMoreOriginals ? offset + limit : null};
   },
 };
 
@@ -172,13 +190,12 @@ function updateTool(ledgers: SessionLedger, stage?: StageEntry): PluginToolDefin
   const summary = output({events: itemList({type: 'object'}), pending: itemList({type: 'object'})});
   return {
     name: pluginToolNames[2],
-    description: '凭当前用户逐字引文登记、更正、取消重要事项或处理歧义。只记录原话明示的属性。',
+    description: '登记事项，必引 sourceSeq 的用户原话，块内唯一。默认 sourceSeq 为最新用户消息，seq 同 sourceSeq，blockIndex 为 0。',
     parameters: closed({
-      sourceSeq: {...seqSchema, description: '缺省时使用当前会话最新一条用户原话。'},
-      decision: {type: 'object', description: '每种决定都带 kind。create 用 eventId、label、attributes。set 用 eventId、expectedRevision、changes。cancel 或 unchanged 用 eventId、expectedRevision。ambiguous 用 candidates（含 eventId 和 expectedRevision）、intent（set 带 changes 或 cancel）和 question。resolve 用 pendingId、eventId。证据不足时用 insufficient_evidence（reason、question），无事项时用 no_event。'},
+      sourceSeq: seqSchema,
+      decision: {type: 'object', description: '按 kind 填字段。create 用 eventId,label,attributes。set/cancel/unchanged 用 eventId,expectedRevision，set 另填 changes。attributes 和 changes 为非空字符串映射。ambiguous 用 candidates 数组（至少两个 eventId,expectedRevision 对象）、intent（kind 为 set 时带 changes 或 kind 为 cancel）、question。用户后续澄清才用 resolve（pendingId,eventId）。insufficient_evidence 用 reason,question。no_event 无其他字段。'},
       evidence: itemList(closed({
-        seq: {...seqSchema, description: '缺省时使用 sourceSeq；未指定 sourceSeq 时为当前最新一条用户原话。'},
-        blockIndex: seqSchema, quote: stringSchema,
+        seq: seqSchema, blockIndex: seqSchema, quote: stringSchema,
       }, ['quote'])),
     }, ['decision', 'evidence']),
     output: {
@@ -186,8 +203,14 @@ function updateTool(ledgers: SessionLedger, stage?: StageEntry): PluginToolDefin
         kind: stringSchema, sourceSeq: seqSchema, proposal: {type: 'object'},
       })}),
       render(args, value) {
-        const {events, pending} = value as UpdateResult;
-        return summary.render(args, {events, pending});
+        // DSH keeps this text in history. Retain the complete structured result and recovery metadata separately.
+        const {events, pending, entry} = value as UpdateResult;
+        const {decision} = entry.proposal;
+        const ids = new Set(decision.kind === 'ambiguous' ? decision.candidates.map(c => c.eventId)
+          : 'eventId' in decision ? [decision.eventId] : []);
+        const related = events.filter(event => ids.has(event.eventId));
+        const otherEventCount = events.length - related.length;
+        return summary.render(args, {events: related, pending, ...(otherEventCount ? {otherEventCount} : {})});
       },
       presentationMeta: (_args, value) => (value as UpdateResult).entry,
     },
@@ -219,7 +242,7 @@ function updateTool(ledgers: SessionLedger, stage?: StageEntry): PluginToolDefin
 function crossSessionTool(archive: CrossSessionArchive): PluginToolDefinition {
   return {
     name: archiveToolName,
-    description: '只读检索已确认的历史事项，默认返回其他会话的有效事项，省略线索按最近更新列出。',
+    description: '默认查其他会话有效事项，无关键词按更新倒序。',
     parameters: closed({...queryFields, status: {type: 'string', enum: ['active', 'cancelled', 'all']},
       limit: {type: 'integer', minimum: 1, maximum: 20}, offset: seqSchema, includeCurrentSession: {type: 'boolean'}}, []),
     output: output({items: itemList({type: 'object'}), total: seqSchema, hasMore: {type: 'boolean'}, nextOffset: nextOffsetSchema}),

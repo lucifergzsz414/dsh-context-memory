@@ -228,6 +228,24 @@ test('malformed JSONL and symlinked paths fail closed, also after a successful q
   assert.throws(() => new CrossSessionArchive(join(alias, 'archive.jsonl')), /链接/);
 });
 
+test('archiving one event still checks the sources of unrelated events', () => {
+  const path = tempArchive(), archive = new CrossSessionArchive(path);
+  const events: SessionEvent[] = [];
+  const ledger = new EventLedger({id: 'fictional-archive-drift', events} as unknown as Session);
+  function create(label: string) {
+    const seq = events.length, quote = label + '在东廊。';
+    events.push({type: 'user/message', seq, time: seq + 1,
+      data: createUserMessage({source: {kind: 'user'}, content: [{type: 'text', text: quote}]})} as SessionEvent);
+    return ledger.apply(seq, {decision: {kind: 'create', eventId: label, label, attributes: {place: '东廊'}},
+      evidence: [{sessionId: ledger.sessionId, seq, blockIndex: 0, start: 0, end: quote.length, quote}]});
+  }
+  create('甲灯');
+  const second = create('乙灯');
+  events[0] = {...events[0]!, time: 100};
+  assert.throws(() => archive.record(ledger, second), /归档原话已更改/);
+  assert.equal(existsSync(path), false);
+});
+
 test('failed archive publication cannot serve the last active row after a confirmed cancellation', () => {
   const path = tempArchive(), archive = new CrossSessionArchive(path);
   const s = Session.create(SessionId('fictional-archive-write-failure')), ledger = new EventLedger(s);
