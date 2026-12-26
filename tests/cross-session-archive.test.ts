@@ -152,6 +152,65 @@ test('archive ranks partial Chinese bigram matches by IDF, then by the latest ti
   assert.equal(archive.search('other').items[0]?.eventId, 'item-3');
 });
 
+test('archive distinguishes a named subject from a passing mention and retains the other matches', async t => {
+  const h = await host(t, tempArchive());
+  const reader = h.ctx.sessions.create(SessionId('fictional-archive-reader'));
+  const write = async (id: string, label: string, quote: string) => {
+    const s = h.ctx.sessions.create(SessionId('fictional-' + id));
+    await h.write(s, quote, {kind:'create', eventId:id, label, attributes:{color:'蓝色'}});
+  };
+  await write('one', '海风', '海风的封面换了颜色。');
+  await write('two', '山谷', '山谷和海风封面相似。');
+  await write('alt', '云层', '云层的新封面颜色更深，设计师还谈到了印刷材料、字体和包装的变化。');
+  const find = async (query: string) => {
+    const page = await h.call(reader, recall, {query}) as {items:{eventId:string}[]};
+    return page.items.map(item=>item.eventId);
+  };
+  assert.deepEqual(await find('海风'), ['one','two']);
+  assert.deepEqual(await find('封面'), ['two','one','alt']);
+  assert.deepEqual(await find('印刷材料'), ['alt']);
+});
+
+test('a distinctive shared clue can connect a later unnamed update without adding archive matches', async t => {
+  const h = await host(t, tempArchive());
+  const write = async (id: string, label: string, quote: string) => {
+    const session = h.ctx.sessions.create(SessionId('fictional-' + id));
+    await h.write(session, quote, {kind: 'create', eventId: id, label, attributes: {type: '试样'}});
+  };
+  await write('ref', '南组', '青瓷釉面采用松烟。');
+  await write('trial', '南组', '松烟减至半量。');
+  await write('now', '南组', '松烟开裂，已经停用。');
+  await write('old', '南组', '青瓷杯子。');
+  await write('alt', '南组', '青瓷碗架。');
+  await write('car', '南组', '青瓷摆件。');
+  await write('bag', '南组', '青瓷挂坠。');
+  await write('key', '南组', '青瓷茶壶。');
+  await write('out', '北组', '松烟开裂，已经停用。');
+  const viewer = h.ctx.sessions.create(SessionId('fictional-unrelated-viewer'));
+  const find = (offset: number, limit: number) => h.call(viewer, recall, {query: '南组 青瓷釉面', offset, limit}) as
+    Promise<{items: {eventId: string; evidence: {quote: string}[]}[]; total: number}>;
+  const page = await find(0, 5);
+  assert.equal(page.total, 8);
+  assert.equal(page.items[0]!.eventId, 'ref');
+  assert.equal(page.items.find(e => e.eventId === 'trial')?.evidence[0]!.quote, '松烟减至半量。');
+  assert.equal(page.items.find(e => e.eventId === 'now')?.evidence[0]!.quote, '松烟开裂，已经停用。');
+  const all = (await find(0, 20)).items;
+  assert.deepEqual([...page.items, ...(await find(5, 5)).items], all);
+  assert.deepEqual(all.map(e => e.eventId).sort(), ['alt', 'bag', 'car', 'key', 'now', 'old', 'ref', 'trial']);
+});
+
+test('a repeated topic with independent evidence stays ahead of a similar object', async t => {
+  const h = await host(t, tempArchive());
+  const rows = ['青瓷釉面采用松烟。', '釉面试烧后效果还可以，松烟减至半量。', '松烟改用新配比。', '漆器杯。', '漆器碗。', '竹篮。'];
+  for (const [i, quote] of rows.entries()) {
+    const s = h.ctx.sessions.create(SessionId('fictional-sample-' + i));
+    await h.write(s, quote, {kind: 'create', eventId: 'p' + i, label: '南组', attributes: {type: '试样'}});
+  }
+  const viewer = h.ctx.sessions.create(SessionId('fictional-viewer'));
+  const page = await h.call(viewer, recall, {query: '南组 青瓷 釉面 漆器', limit: 2}) as {items: {eventId: string}[]};
+  assert.deepEqual(page.items.map(e => e.eventId), ['p0', 'p1']);
+});
+
 test('slash compaction and single removal preserve revision order, evidence and session isolation', async t => {
   const path = tempArchive(), h = await host(t, path), reader = new CrossSessionArchive(path);
   const a = h.ctx.sessions.create(SessionId('fictional-a')), b = h.ctx.sessions.create(SessionId('fictional-b'));

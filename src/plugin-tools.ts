@@ -1,10 +1,12 @@
 import type { Session } from '@deepseek-ai/dsh-session';
 import { array, fields, integer, object, text } from './experiment-validation.ts';
 import { eventAt, isDialogue, type DialogueEvent } from './originals.ts';
-import { searchOriginals, searchQueries } from './search.ts';
+import { extractFeatures, searchOriginals, searchQueries } from './search.ts';
+import { buildFactView } from './fact-view.ts';
+import { sameSpan, type EventLedger, type SourceOwner } from './event-ledger.ts';
 import type { CrossSessionArchive } from './cross-session-archive.ts';
-import type { LedgerEntry } from './memory-contracts.ts';
-import { eventEntryKind, eventUpdateToolName, summarizeEvents, type EventEntryMeta, type SessionLedger } from './session-ledger.ts';
+import type { EventDecision, EventTarget, LedgerEntry, SourceSpan } from './memory-contracts.ts';
+import { eventUpdateToolName, indexCreations, originalHints, recoveryEntry, summarizeEvents, type EventEntryMeta, type SessionLedger } from './session-ledger.ts';
 
 type Schema = {
   type: 'object' | 'array' | 'string' | 'number' | 'integer' | 'boolean' | 'null';
@@ -91,11 +93,11 @@ function compactOriginal(event: DialogueEvent) {
   return {seq: event.seq, role: dialogueMessage(event).role, blocks: textBlocks(event)};
 }
 
-function readFrom(session: Session, start: number, direction: 1 | -1, count: number, skip = 0) {
+function readFrom(session: Session, start: number, direction: 1 | -1, count: number, skip = 0, userOnly = false) {
   const page: DialogueEvent[] = [];
   for (let i = start; i >= 0 && i < session.seq && page.length < count; i += direction) {
     const event = eventAt(session, i);
-    if (!event || !isDialogue(event) || !isTextOriginal(event)) continue;
+    if (!event || !isDialogue(event) || (userOnly && event.type !== 'user/message') || !isTextOriginal(event)) continue;
     if (skip) skip--;
     else page.push(event);
   }
@@ -103,14 +105,167 @@ function readFrom(session: Session, start: number, direction: 1 | -1, count: num
   return page;
 }
 
-const searchTool: PluginToolDefinition = {
+type SearchHit = {seq: number; matchedFeatures: string[]};
+type Ambiguity = {candidates: EventTarget[]; question: string; originalHints?: string[];
+  cancelled?: string[]; pendingId?: string};
+
+function clarification(ledger: EventLedger, creations: ReturnType<typeof indexCreations>, owners: SourceOwner[]): Ambiguity {
+  const cancelled: string[] = [];
+  const candidates = owners.map(({eventId}) => {
+    const change = ledger.latestChange(eventId)!;
+    if (change.effect?.kind === 'cancel') cancelled.push(eventId);
+    return {eventId, expectedRevision:change.revision};
+  });
+  const pending = ledger.pending().filter(p => p.candidates.length === candidates.length &&
+    candidates.every(c => p.candidates.some(r => r.eventId === c.eventId && r.expectedRevision === c.expectedRevision)));
+  const waiting = pending.length === 1 ? pending[0] : undefined;
+  const hints = originalHints(creations, candidates);
+  const question = waiting?.question ?? (hints ? '你指的是原定' + hints.map(h => '「' + h + '」').join('还是') + '的那项？'
+    : '你指的是哪一项？请补充能区分它的原始安排。');
+  return {candidates, question, ...(hints && {originalHints:hints}), ...(cancelled.length && {cancelled}),
+    ...(waiting && {pendingId:waiting.id})};
+}
+
+// Only the original's own quotes and explicitly confirmed names can narrow a hit.
+function matchingEvents(owners: readonly SourceOwner[], hit: SearchHit, queries: string[], entries: readonly LedgerEntry[],
+  ledger: EventLedger, issues: Map<SourceSpan, Ambiguity>) {
+  if (owners.length < 2) return owners;
+  const scopes = owners.map(owner => ({
+    owner, quoted: extractFeatures(owner.spans.map(s => s.quote).concat(owner.sharedText ?? []).join('\n'), true),
+  }));
+  const labels = new Map<string, Set<string>>();
+  let origins: ReturnType<typeof indexCreations> | undefined;
+  const selected = new Set<SourceOwner>();
+  for (const query of queries) {
+    const clues = extractFeatures(query);
+    const terms = hit.matchedFeatures.filter(term => clues.has(term));
+    if (!terms.length) continue;
+    const matches = scopes.filter(s => terms.every(term => s.quoted.has(term))).map(s => s.owner);
+    if (!matches.length) return owners;
+    // Only break a tie on identical quoted spans. Distinct quotes can independently support the same clue.
+    const first = matches[0]!.spans[0]!;
+    const shared = matches.length > 1 && matches.every(({spans}) => spans.length === 1 && sameSpan(spans[0]!, first));
+    if (!shared) {
+      for (const owner of matches) selected.add(owner);
+      continue;
+    }
+    // A repeated word can describe both events even if only one label repeats it.
+    const text = first.quote.normalize('NFKC').toLowerCase();
+    if (!origins) {
+      origins = indexCreations(entries, new Set(owners.map(o => o.eventId)));
+      for (const [id, entry] of origins) labels.set(id, extractFeatures(entry.effect.label, true));
+    }
+    const once = terms.filter(t => text.includes(t) && text.indexOf(t) === text.lastIndexOf(t));
+    const unique = once.filter(t => matches.some(m => labels.get(m.eventId)!.has(t)));
+    const named = unique.length ? matches.filter(m => unique.every(t => labels.get(m.eventId)!.has(t))) : [];
+    const group = named.length ? named : matches;
+    const creations = origins;
+    const label = creations.get(group[0]!.eventId)!.effect.label;
+    const specific = once.filter(t => !labels.get(group[0]!.eventId)!.has(t));
+    if (group.length > 1 && specific.length && group.every(o => {
+      const origin = creations.get(o.eventId)!;
+      return origin.sourceSeq === hit.seq && origin.effect.label === label;
+    })) {
+      const confirmed = group.filter(o => o.identities?.some(span => {
+        const words = extractFeatures(span.quote, true);
+        return specific.every(term => words.has(term));
+      }));
+      if (confirmed.length === 1) { selected.add(confirmed[0]!); continue; }
+      if (!issues.has(first)) issues.set(first, clarification(ledger, creations, group));
+    }
+    for (const owner of group) selected.add(owner);
+  }
+  return [...selected];
+}
+
+const evidenceBlocks = (events: DialogueEvent[]) =>
+  events.flatMap(event => textBlocks(event).map(block => ({seq: event.seq, ...block})));
+
+function userEvidence(session: Session, ledgers: SessionLedger, candidates: SearchHit[], queries: string[],
+  evidence: DialogueEvent[], followUps: Map<number, DialogueEvent>) {
+  const bySeq = new Map<number, DialogueEvent>(evidence.map(event => [event.seq, event]));
+  const links = new Map<number, Map<SourceSpan, string>>();
+  const issues = new Map<SourceSpan, Ambiguity>();
+  function link(seq: number, owner: SourceOwner) {
+    if (!owner.links.length) return;
+    const group = links.get(seq) ?? new Map<SourceSpan, string>();
+    for (const span of owner.links) group.set(span, owner.eventId);
+    links.set(seq, group);
+  }
+  const ledger = ledgers.peekLedger(session);
+  if (ledger && candidates.some(hit => ledger.sourceOwners(hit.seq).length) && ledger.sourcesMatch()) {
+    const entries = ledger.history();
+    const hitsById = new Map<string, number[]>();
+    const siblings = new Set<string>();
+    for (const hit of candidates) {
+      const owners = ledger.sourceOwners(hit.seq);
+      const matched = matchingEvents(owners, hit, queries, entries, ledger, issues);
+      for (const owner of owners) if (!matched.includes(owner)) siblings.add(owner.eventId);
+      for (const owner of matched) {
+        link(hit.seq, owner);
+        const {eventId} = owner;
+        const hits = hitsById.get(eventId) ?? [];
+        hits.push(hit.seq);
+        hitsById.set(eventId, hits);
+      }
+    }
+    // Omit a neighbor only when the entire message is a separate sibling update.
+    // Direct matches and all sources of the selected facts remain available.
+    const siblingOnly = (event: DialogueEvent) => {
+      if (candidates.some(hit => hit.seq === event.seq)) return false;
+      const record = ledger.recordForSource(event.seq);
+      if (!record || entries[record.revision]?.sourceSeq === event.seq) return false;
+      const {decision, evidence: quotes} = record.proposal;
+      if ((decision.kind !== 'set' && decision.kind !== 'cancel') ||
+          !siblings.has(decision.eventId) || hitsById.has(decision.eventId)) return false;
+      const blocks = textBlocks(event);
+      return blocks.length === 1 && quotes.length === 1 && quotes[0]!.quote === blocks[0]!.text;
+    };
+    if (siblings.size) {
+      for (const event of evidence) if (siblingOnly(event)) bySeq.delete(event.seq);
+      for (const [hit, event] of followUps) if (siblingOnly(event)) followUps.delete(hit);
+    }
+    const related = entries.filter(e => e.effect && hitsById.has(e.effect.eventId));
+    const seen = new Set<number>();
+    for (const fact of buildFactView(related, true, 'current').facts) {
+      if (seen.has(fact.recordRevision)) continue;
+      seen.add(fact.recordRevision);
+      const hits = hitsById.get(fact.eventId)!;
+      const sourceSeq = entries[fact.recordRevision - 1]!.sourceSeq;
+      link(sourceSeq, ledger.sourceOwners(sourceSeq).find(o => o.eventId === fact.eventId)!);
+      for (const span of fact.evidence) {
+        const {seq} = span;
+        for (const hit of hits) if (seq > hit) followUps.delete(hit);
+        if (bySeq.has(seq)) continue;
+        const event = eventAt(session, seq);
+        if (event?.type === 'user/message' && isTextOriginal(event)) bySeq.set(seq, event);
+      }
+    }
+  }
+  // Without a linked change, allow one intervening user turn.
+  for (const event of followUps.values()) bySeq.set(event.seq, event);
+  return evidenceBlocks([...bySeq.values()].sort((a, b) => a.seq - b.seq)).map(block => {
+    const scoped = [...(links.get(block.seq) ?? [])].filter(([span]) => span.blockIndex === block.blockIndex)
+      .map(([span, eventId]) => ({eventId, quote: span.quote}));
+    if (!issues.size) return scoped.length ? {...block, links: scoped} : block;
+    const ambiguities = [...issues].filter(([span]) => span.seq === block.seq && span.blockIndex === block.blockIndex)
+      .map(([,issue]) => issue);
+    return {...block, ...(scoped.length && {links:scoped}), ...(ambiguities.length && {ambiguities})};
+  });
+}
+
+const searchTool = (ledgers: SessionLedger): PluginToolDefinition => ({
   name: pluginToolNames[0],
   description: '用 query 或 queries 查本会话原话。查用户用 role=user，翻页用 offset=nextOffset。',
   parameters: closed({...queryFields, role: {type: 'string', enum: ['user', 'assistant']},
     order: {type: 'string', enum: ['relevance', 'recent']}, offset: seqSchema}, []),
   output: output({
     candidates: itemList(closed({seq: seqSchema, score: {type: 'number'}, matchedFeatures: itemList(stringSchema)})),
-    evidence: itemList(closed({seq: seqSchema, blockIndex: seqSchema, text: stringSchema})),
+    evidence: itemList(closed({seq: seqSchema, blockIndex: seqSchema, text: stringSchema,
+      links: itemList(closed({eventId: stringSchema, quote: stringSchema})),
+      ambiguities: itemList(closed({candidates:itemList(closed({eventId:stringSchema,expectedRevision:seqSchema})),
+        question:stringSchema,originalHints:itemList(stringSchema),cancelled:itemList(stringSchema),pendingId:stringSchema},
+        ['candidates','question']))}, ['seq', 'blockIndex', 'text'])),
     hasMoreCandidates: {type: 'boolean'}, nextOffset: nextOffsetSchema,
   }),
   isConcurrencySafe: () => true,
@@ -125,20 +280,22 @@ const searchTool: PluginToolDefinition = {
     const result = searchOriginals(session, queries, session.seq - 1, offset,
       event => isTextOriginal(event) && (!role || dialogueMessage(event).role === role), order);
     if (result.error !== undefined) throw Error(result.error);
-    const {candidates, evidence, hasMoreCandidates} = result;
+    const {candidates, hasMoreCandidates} = result;
+    const evidence = role === 'user' && candidates.length
+      ? userEvidence(session, ledgers, candidates, queries, result.evidence, result.followUps) : evidenceBlocks(result.evidence);
     return {
       candidates: candidates.map(({seq, score, matchedFeatures}) => ({seq, score, matchedFeatures})),
-      evidence: evidence.flatMap(event => textBlocks(event).map(block => ({seq: event.seq, ...block}))),
+      evidence,
       hasMoreCandidates, nextOffset: hasMoreCandidates ? offset + candidates.length : null,
     };
   },
-};
+});
 
 const readTool: PluginToolDefinition = {
   name: pluginToolNames[1],
-  description: '读指定 seqs、aroundSeq 前后各 window 条，或用 offset 和 limit 分页（fromEnd 从末尾翻）。',
+  description: '读 seqs、aroundSeq 前后各 window 条，或 offset/limit 分页。fromEnd 倒翻，afterUserSeq 只读该条之后的用户原话。',
   parameters: closed({seqs: {type: 'array', items: seqSchema, maxItems: 20}, aroundSeq: seqSchema,
-    window: {type: 'integer', minimum: 1, maximum: 5}, offset: seqSchema,
+    window: {type: 'integer', minimum: 1, maximum: 5}, offset: seqSchema, afterUserSeq: seqSchema,
     limit: {type: 'integer', minimum: 1, maximum: 20}, fromEnd: {type: 'boolean'}}, []),
   output: output({
     events: itemList(closed({seq: seqSchema, role: stringSchema, blocks: itemList(closed({blockIndex: seqSchema, text: stringSchema}))})),
@@ -170,12 +327,19 @@ const readTool: PluginToolDefinition = {
       const events = [...before, anchor, ...after].map(compactOriginal);
       return {events, hasMoreOriginals: false, nextOffset: null};
     }
-    fields(args, [], ['offset', 'limit', 'fromEnd']);
+    const userOnly = Object.hasOwn(args, 'afterUserSeq');
+    fields(args, [], ['offset', 'limit', userOnly ? 'afterUserSeq' : 'fromEnd']);
     const offset = Object.hasOwn(args, 'offset') ? seq(args.offset) : 0;
     const limit = Object.hasOwn(args, 'limit') ? integer(args.limit, 1, 20) : 5;
     if (Object.hasOwn(args, 'fromEnd') && typeof args.fromEnd !== 'boolean') throw Error('fromEnd 需要布尔值。');
+    let start = 0;
+    if (userOnly) {
+      const anchor = eventAt(session, seq(args.afterUserSeq));
+      if (anchor?.type !== 'user/message' || !isTextOriginal(anchor)) throw Error('afterUserSeq 需要用户原话编号。');
+      start = anchor.seq + 1;
+    }
     const page = args.fromEnd ? readFrom(session, session.seq - 1, -1, limit + 1, offset)
-      : readFrom(session, 0, 1, limit + 1, offset);
+      : readFrom(session, start, 1, limit + 1, offset, userOnly);
     const hasMoreOriginals = page.length > limit;
     if (hasMoreOriginals) page.pop();
     if (args.fromEnd) page.reverse();
@@ -183,14 +347,14 @@ const readTool: PluginToolDefinition = {
   },
 };
 
-type UpdateResult = ReturnType<typeof summarizeEvents> & {entry: EventEntryMeta};
+type UpdateResult = ReturnType<typeof summarizeEvents> & {entry: EventEntryMeta; notApplied?: 'already_cancelled'};
 
 type StageEntry = (session: Session, entry: LedgerEntry, callId?: string) => void;
 function updateTool(ledgers: SessionLedger, stage?: StageEntry): PluginToolDefinition {
   const summary = output({events: itemList({type: 'object'}), pending: itemList({type: 'object'})});
   return {
     name: pluginToolNames[2],
-    description: '登记事项，必引 sourceSeq 的用户原话，块内唯一。默认 sourceSeq 为最新用户消息，seq 同 sourceSeq，blockIndex 为 0。',
+    description: '逐项引用块内唯一子句，共指不拆。默认 sourceSeq 最新用户消息，seq 同 sourceSeq，blockIndex 为 0。resolve 仅在确认专名时加 identityQuote，须同引原消息的专名和含该名称的澄清。',
     parameters: closed({
       sourceSeq: seqSchema,
       decision: {type: 'object', description: '按 kind 填字段。create 用 eventId,label,attributes。set/cancel/unchanged 用 eventId,expectedRevision，set 另填 changes。attributes 和 changes 为非空字符串映射。ambiguous 用 candidates 数组（至少两个 eventId,expectedRevision 对象）、intent（kind 为 set 时带 changes 或 kind 为 cancel）、question。用户后续澄清才用 resolve（pendingId,eventId）。insufficient_evidence 用 reason,question。no_event 无其他字段。'},
@@ -199,18 +363,18 @@ function updateTool(ledgers: SessionLedger, stage?: StageEntry): PluginToolDefin
       }, ['quote'])),
     }, ['decision', 'evidence']),
     output: {
-      schema: closed({...summary.schema.properties, entry: closed({
+      schema: closed({...summary.schema.properties, notApplied: stringSchema, entry: closed({
         kind: stringSchema, sourceSeq: seqSchema, proposal: {type: 'object'},
-      })}),
+      })}, ['events','pending','entry']),
       render(args, value) {
         // DSH keeps this text in history. Retain the complete structured result and recovery metadata separately.
-        const {events, pending, entry} = value as UpdateResult;
-        const {decision} = entry.proposal;
+        const {events, pending, notApplied} = value as UpdateResult;
+        const {decision} = args as {decision: EventDecision};
         const ids = new Set(decision.kind === 'ambiguous' ? decision.candidates.map(c => c.eventId)
           : 'eventId' in decision ? [decision.eventId] : []);
         const related = events.filter(event => ids.has(event.eventId));
         const otherEventCount = events.length - related.length;
-        return summary.render(args, {events: related, pending, ...(otherEventCount ? {otherEventCount} : {})});
+        return summary.render(args, {events: related, pending, notApplied, ...(otherEventCount ? {otherEventCount} : {})});
       },
       presentationMeta: (_args, value) => (value as UpdateResult).entry,
     },
@@ -230,7 +394,9 @@ function updateTool(ledgers: SessionLedger, stage?: StageEntry): PluginToolDefin
       const entry = ledgers.recordEventWithQuotes(session, sourceSeq, args.decision, evidence);
       const result: UpdateResult = {
         ...summarizeEvents(ledger),
-        entry: {kind: eventEntryKind, sourceSeq: entry.sourceSeq, proposal: entry.proposal},
+        ...(entry.proposal.decision.kind === 'resolve' && entry.effect?.kind === 'unchanged'
+          ? {notApplied: 'already_cancelled' as const} : {}),
+        entry: recoveryEntry(ledger, entry),
       };
       if (stage && entry.revision > previousRevision && entry.effect && entry.effect.kind !== 'unchanged')
         stage(session, entry, exec.callId);
@@ -258,7 +424,7 @@ export function registerPluginTools(runtime: PluginToolRuntime, ledgers: Session
     for (const unregister of disposers.splice(0).reverse()) unregister();
   };
   try {
-    for (const tool of [searchTool, readTool, updateTool(ledgers, stage)]) disposers.push(runtime.register(tool));
+    for (const tool of [searchTool(ledgers), readTool, updateTool(ledgers, stage)]) disposers.push(runtime.register(tool));
     if (archive) disposers.push(runtime.register(crossSessionTool(archive)));
   } catch (error) {
     dispose();

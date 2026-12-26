@@ -46,13 +46,17 @@ export function compileQuery(queries: readonly string[]) {
     // Each document is scanned in order. Repeated words and blocks count only once.
     if (indices && indices.at(-1) !== index) indices.push(index);
   }
+  function collectFeatures(terms: Set<string>, index: number) {
+    if (terms.size <= wanted.length) {
+      for (const term of terms) record(term, index);
+    } else {
+      for (const term of wanted) if (terms.has(term)) record(term, index);
+    }
+    return terms.size > 0;
+  }
   function collect(text: string, index: number): boolean {
     // Bound repeated substring scans for long clues by tokenizing the block once.
-    if (wanted.length > 32) {
-      const terms = extractFeatures(text, true);
-      for (const term of terms) record(term, index);
-      return terms.size > 0;
-    }
+    if (wanted.length > 32) return collectFeatures(extractFeatures(text, true), index);
     const normalized = normalize(text, words.length > 0);
     // Han unigrams and bigrams are literal substrings. Other clues require entire tokens.
     for (const term of han) if (normalized.includes(term)) record(term, index);
@@ -61,13 +65,17 @@ export function compileQuery(queries: readonly string[]) {
     }
     return /[\p{L}\p{N}]/u.test(normalized);
   }
-  return {postings, collect};
+  return {postings, collect, collectFeatures};
+}
+
+export function inverseDocumentFrequency(count: number, frequency: number) {
+  return Math.log(1 + (count - frequency + 0.5) / (frequency + 0.5));
 }
 
 export function scoreDocuments(postings: Map<string, number[]>, count: number) {
   const hits: {index: number; score: number; matchedFeatures: string[]}[] = [];
   for (const [term, indices] of postings) {
-    const weight = Math.log(1 + (count - indices.length + 0.5) / (indices.length + 0.5));
+    const weight = inverseDocumentFrequency(count, indices.length);
     for (const index of indices) {
       const hit = hits[index] ??= {index, score: 0, matchedFeatures: []};
       hit.score += weight;
@@ -103,16 +111,19 @@ export function searchOriginals(session: Session, question: string | readonly st
   else candidates.sort((a, b) => b.score - a.score || b.index - a.index);
   if (offset > candidates.length) return {error: '偏移超过当前快照候选范围；请从第一页重新查询。'};
   const evidence = new Set<DialogueEvent>();
+  const followUps = new Map<number, DialogueEvent>();
   const page = candidates.slice(offset, offset + PAGE_SIZE).map(({index, score, matchedFeatures}) => {
     // Neighbors are context, not a claim of coreference or current factual authority.
     const window = dialogue.slice(Math.max(0, index - 1), index + 2);
+    const followUp = dialogue[index + 2];
+    if (followUp) followUps.set(dialogue[index]!.seq, followUp);
     for (const event of window) evidence.add(event);
     const contextSeqs = window.filter(event => event.seq !== dialogue[index]!.seq).map(event => event.seq);
     return { seq: dialogue[index]!.seq, score, matchedFeatures, contextSeqs };
   });
   const hasMoreCandidates = offset + page.length < candidates.length;
   return {
-    candidates: page, candidatesTotal: candidates.length, hasMoreCandidates,
+    candidates: page, candidatesTotal: candidates.length, hasMoreCandidates, followUps,
     evidence: [...evidence].sort((a, b) => a.seq - b.seq),
     scannedDialogueCount: dialogue.length,
     searchableDialogueCount,

@@ -45,6 +45,7 @@ test('all existing decisions have strict schemas, including clarification intent
     {kind: 'ambiguous', candidates: [{eventId: 'class-a', expectedRevision: 1}, {eventId: 'class-b', expectedRevision: 2}], intent: {kind: 'cancel'}, question: '甲还是乙？'},
     {kind: 'ambiguous', candidates: [{eventId: 'class-a', expectedRevision: 1}, {eventId: 'class-b', expectedRevision: 2}], intent: {kind: 'set', changes: {when: '周日'}}, question: '甲还是乙？'},
     {kind: 'resolve', pendingId: 'clarification-3', eventId: 'class-b'},
+    {kind: 'resolve', pendingId: 'clarification-3', eventId: 'class-b', identityQuote: '花艺课'},
   ];
   for (const decision of decisions) {
     const raw = {decision, evidence: [span()]};
@@ -98,6 +99,7 @@ test('unknown decisions, malformed maps, empty evidence and invalid ambiguous in
     {kind: 'invent'}, {...proposal().decision, eventId: '  '}, {...proposal().decision, attributes: {}},
     {...proposal().decision, attributes: {when: 2}}, {...proposal().decision, attributes: []},
     {kind: 'ambiguous', candidates: [], intent: {kind: 'cancel'}, question: '哪个？'},
+    {kind:'resolve', pendingId:'clarification-3', eventId:'class-a', identityQuote:'  '},
     {kind: 'ambiguous', candidates: candidates().targets, intent: {kind: 'cancel'}, question: '哪个？'},
     {kind: 'ambiguous', candidates: [...candidates().targets, {eventId: 'b', expectedRevision: 1}], intent: {kind: 'unknown'}, question: '哪个？'},
     {kind: 'ambiguous', candidates: [...candidates().targets, {eventId: 'b', expectedRevision: 1}], intent: {kind: 'cancel', changes: {}}, question: '哪个？'},

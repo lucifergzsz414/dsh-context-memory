@@ -7,7 +7,7 @@ import type { EventLedger } from './event-ledger.ts';
 import { buildFactView } from './fact-view.ts';
 import type { LedgerEntry, SourceSpan } from './memory-contracts.ts';
 import { dataArray, dataText, integer, object, text } from './experiment-validation.ts';
-import { compileQuery, scoreDocuments, searchQueries } from './search.ts';
+import { compileQuery, extractFeatures, inverseDocumentFrequency, scoreDocuments, searchQueries } from './search.ts';
 
 interface ArchiveRow {
   kind: 'event-v1'; sessionId: string; sourceSeq: number; eventId: string; label: string;
@@ -51,6 +51,35 @@ function project(rows: Projection, row: ArchiveRow) {
     rows.delete(key); // Preserve append order when distinct events share a timestamp.
   }
   rows.set(key, row);
+}
+
+// Projection replaces the row on revision. Its terms have the same lifetime.
+const quoteTerms = new WeakMap<ArchiveRow, Set<string>>();
+function quoteFeatures(row: ArchiveRow) {
+  let terms = quoteTerms.get(row);
+  if (!terms) {
+    terms = extractFeatures(row.evidence.map(e => e.quote).join('\n'), true);
+    quoteTerms.set(row, terms);
+  }
+  return terms;
+}
+
+// A quotation can pick up the subject without repeating its name. Only use
+// shared terms that distinguish it better than the label, never to add rows.
+function sharedClues(rows: ArchiveRow[], anchor: ArchiveRow, query: Map<string, number[]>) {
+  const scores = new Map<number, number>();
+  const subjects = rows.reduce((n, row) => n + Number(row.label === anchor.label), 0);
+  if (subjects <= 2) return scores;
+  const clues = compileQuery([...quoteFeatures(anchor)].filter(t => t.length > 1 && !query.has(t)));
+  if (!clues.postings.size) return scores;
+  rows.forEach((row, i) => clues.collectFeatures(quoteFeatures(row), i));
+  for (const indices of clues.postings.values()) {
+    if (indices.length < 2 || indices.length >= subjects) continue;
+    const weight = Math.log((subjects + 0.5) / (indices.length + 0.5));
+    for (const i of indices) if (rows[i]!.label === anchor.label)
+      scores.set(i, Math.max(scores.get(i) ?? 0, weight));
+  }
+  return scores;
 }
 
 export class CrossSessionArchive {
@@ -208,14 +237,45 @@ export class CrossSessionArchive {
     const candidates = [...this.load(this.stat()).values()].reverse().filter(row =>
       (args.includeCurrentSession || row.sessionId !== currentSessionId) && (status === 'all' || row.status === status));
     let matches = candidates.sort((a, b) => b.archivedAt.localeCompare(a.archivedAt));
-    if (queries.length) {
-      const {postings, collect} = compileQuery(queries);
-      candidates.forEach((row, index) => {
-        collect([row.eventId, row.label, ...Object.values(row.attributes), ...row.evidence.map(e => e.quote)].join('\n'), index);
+    if (queries.length && candidates.length) {
+      const {postings, collect, collectFeatures} = compileQuery(queries);
+      const labels = compileQuery(queries);
+      const lengths = candidates.map((row, index) => {
+        const metadata = [row.eventId, row.label, ...Object.values(row.attributes)].join('\n');
+        collect(metadata, index);
+        collectFeatures(quoteFeatures(row), index);
+        labels.collect(row.label, index);
+        return row.evidence.reduce((n, e) => n + 1 + e.quote.length, metadata.length);
       });
-      // Stable sorting preserves timestamp/append order for equally relevant rows.
-      matches = scoreDocuments(postings, candidates.length)
-        .sort((a, b) => b.score - a.score).map(match => candidates[match.index]!);
+      // Distinguish a subject match from a mention. Use BM25 length normalization
+      // for binary term counts, with UTF-16 length as the document size.
+      const labelScores = new Map(scoreDocuments(labels.postings, candidates.length).map(h => [h.index, h.score]));
+      const mean = lengths.reduce((sum, n) => sum + n, 0) / lengths.length;
+      const norm = (index: number) => 1 + 1.2 * (0.25 + 0.75 * lengths[index]! / mean);
+      let hits = scoreDocuments(postings, candidates.length);
+      for (const hit of hits) {
+        hit.score = (hit.score + (labelScores.get(hit.index) ?? 0)) / norm(hit.index);
+      }
+      const byScore = (a: {score: number}, b: {score: number}) => b.score - a.score;
+      hits.sort(byScore);
+      const first = hits[0];
+      if (first && labelScores.has(first.index) && hits.length > 1) {
+        const support = sharedClues(candidates, candidates[first.index]!, postings);
+        const repeated = new Map<string, number>();
+        for (const term of first.matchedFeatures) {
+          if (labels.postings.get(term)!.length === 0)
+            repeated.set(term, inverseDocumentFrequency(candidates.length, postings.get(term)!.length) / 2);
+        }
+        const rest = hits.slice(1);
+        // A repeated topic can be a follow-up when the quotes also share an independent clue.
+        for (const hit of rest) {
+          const delta = support.get(hit.index) ??
+            -hit.matchedFeatures.reduce((sum, term) => sum + (repeated.get(term) ?? 0), 0);
+          hit.score += delta / norm(hit.index);
+        }
+        hits = [first, ...rest.sort(byScore)];
+      }
+      matches = hits.map(match => candidates[match.index]!);
     }
     const items = matches.slice(offset, offset + limit).map(r => ({
       sessionId: r.sessionId, eventId: r.eventId, label: r.label, revision: r.revision, status: r.status,

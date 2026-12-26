@@ -20,8 +20,8 @@ function reader(stage: Stage) {
     fail,
     object: (value: unknown, path: string, required?: readonly string[], optional?: readonly string[]) =>
       object(value, required, optional, at(path)),
-    fields: (value: Record<string, unknown>, path: string, required: readonly string[]) =>
-      fields(value, required, undefined, at(path)),
+    fields: (value: Record<string, unknown>, path: string, required: readonly string[], optional?: readonly string[]) =>
+      fields(value, required, optional, at(path)),
     text: (value: unknown, path: string, nonblank = true) => dataText(value, nonblank, at(path)),
     integer: (value: unknown, path: string, minimum = 0) => integer(value, minimum, Number.MAX_SAFE_INTEGER, at(path)),
     array: (value: unknown, path: string, minimum = 0) => dataArray(value, minimum, at(path)),
@@ -79,8 +79,9 @@ function decision(value: unknown, path: string, r: Reader): EventDecision {
       return {kind: 'ambiguous', candidates: r.array(data.candidates, `${path}.candidates`, 2).map((item, i) => target(item, `${path}.candidates[${i}]`, r)),
         intent: intent(data.intent, `${path}.intent`, r), question: r.text(data.question, `${path}.question`)};
     case 'resolve':
-      r.fields(data, path, ['kind', 'pendingId', 'eventId']);
-      return {kind: 'resolve', pendingId: r.text(data.pendingId, `${path}.pendingId`), eventId: r.text(data.eventId, `${path}.eventId`)};
+      r.fields(data, path, ['kind', 'pendingId', 'eventId'], ['identityQuote']);
+      return {kind: 'resolve', pendingId: r.text(data.pendingId, `${path}.pendingId`), eventId: r.text(data.eventId, `${path}.eventId`),
+        ...(Object.hasOwn(data, 'identityQuote') && {identityQuote: r.text(data.identityQuote, `${path}.identityQuote`)})};
     default: return r.fail(`${path}.kind`, 'supported event decision required');
   }
 }

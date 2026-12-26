@@ -24,7 +24,58 @@ function frozenData(value: unknown): boolean {
   return true;
 }
 
-interface RegisteredSource { version: SourceVersion; immutable?: DialogueEvent }
+export interface SourceOwner {
+  readonly eventId: string;
+  readonly spans: readonly SourceSpan[];
+  readonly links: readonly SourceSpan[];
+  readonly sharedText?: readonly string[];
+  readonly identities?: readonly SourceSpan[];
+}
+interface RegisteredSource { version: SourceVersion; immutable?: DialogueEvent; owners?: readonly SourceOwner[] }
+
+export const sameSpan = (a: SourceSpan, b: SourceSpan) =>
+  a.seq === b.seq && a.blockIndex === b.blockIndex && a.start === b.start && a.end === b.end;
+
+// Rebuild only this message's group. The original quotations stay in the receipts.
+function groupOwners(entries: LedgerEntry[]): readonly SourceOwner[] {
+  const quotes = new Map<string, SourceSpan[]>();
+  for (const {effect, proposal, sourceSeq} of entries) {
+    if (!effect) continue;
+    const spans = quotes.get(effect.eventId) ?? [];
+    for (const span of proposal.evidence) {
+      if (span.seq === sourceSeq && !spans.some(s => sameSpan(s, span))) spans.push(span);
+    }
+    quotes.set(effect.eventId, spans);
+  }
+  const scopes = [...quotes].map(([eventId, spans]) => ({eventId, spans, sharedText: [] as string[]}));
+  // Narrow a shared passage only when every owner supplied an inner quote.
+  // Uncovered text (e.g. a common venue) remains searchable, never a new evidence link.
+  for (const outer of [...quotes.values()].flat()) {
+    const shared = scopes.filter(o => o.spans.some(s => sameSpan(s, outer)));
+    if (shared.length < 2) continue;
+    // Read the submitted spans so nested passages are independent of citation order.
+    const parts = shared.map(o => quotes.get(o.eventId)!.filter(s => s.blockIndex === outer.blockIndex &&
+      s.start >= outer.start && s.end <= outer.end && !sameSpan(s, outer)));
+    if (parts.some(group => !group.length)) continue;
+    const context: string[] = [];
+    let cursor = outer.start;
+    for (const part of parts.flat().sort((a, b) => a.start - b.start)) {
+      if (part.start > cursor) context.push(outer.quote.slice(cursor - outer.start, part.start - outer.start));
+      cursor = Math.max(cursor, part.end);
+    }
+    if (cursor < outer.end) context.push(outer.quote.slice(cursor - outer.start));
+    for (const owner of shared) {
+      owner.spans = owner.spans.filter(s => !sameSpan(s, outer));
+      owner.sharedText.push(...context);
+    }
+  }
+  return freeze(scopes.map(owner => ({
+    ...owner,
+    links: scopes.length === 1 ? [] : owner.spans.filter(span => !scopes.some(other =>
+      other !== owner && other.spans.some(s => s.blockIndex === span.blockIndex &&
+        s.start < span.end && span.start < s.end))),
+  })));
+}
 
 function attributes(value: Attributes): void {
   if (!value || typeof value !== 'object' || Array.isArray(value) || !Object.keys(value).length ||
@@ -45,6 +96,8 @@ export class EventLedger {
   get revision(): number { return this.entries.length; }
   get latestSourceSeq(): number { return this.entries.at(-1)?.sourceSeq ?? -1; }
   history(): readonly LedgerEntry[] { return Object.freeze([...this.entries]); }
+  latestChange(eventId: string) { return this.latestChanges.get(eventId); }
+  sourceOwners(seq: number): readonly SourceOwner[] { return this.registeredSources.get(seq)?.owners ?? []; }
   recordForSource(seq: number): LedgerEntry | undefined {
     // Source order is monotonic. Multiple decisions on one message form a contiguous group.
     let lo = 0, hi = this.entries.length;
@@ -148,6 +201,12 @@ export class EventLedger {
     }
     return Object.freeze([...open.values()]);
   }
+  /** Read the candidate revisions as they stood when asked, before any later cancellation. */
+  hadCancelledCandidate(entry: LedgerEntry): boolean {
+    const ask = entry.pending ?? (entry.resolvesPendingId
+      ? this.entries.find(e => e.pending?.id === entry.resolvesPendingId)?.pending : null);
+    return !!ask?.candidates.some(c => this.entries[c.expectedRevision - 1]!.effect?.kind === 'cancel');
+  }
   /** Compatibility/operational projection, including historical attributes of cancelled entities.
    * Fact consumers must use factView(); retrieval uses effectiveEvents(). */
   currentEvents(): readonly EventState[] {
@@ -196,11 +255,13 @@ export class EventLedger {
   /** No live ledger is exposed while consuming the synchronous recovery stream. */
   static replay(session: Session, records: Iterable<{
     sourceSeq: number; proposal: EventProposal; versions: readonly SourceVersion[];
+    verify?: (entry: LedgerEntry) => void;
   }>): EventLedger | undefined {
     let ledger: EventLedger | undefined;
-    for (const {sourceSeq, proposal, versions} of records) {
+    for (const {sourceSeq, proposal, versions, verify} of records) {
       ledger ??= new EventLedger(session);
-      ledger.#append(sourceSeq, proposal, 'complete', versions, true);
+      const entry = ledger.#append(sourceSeq, proposal, 'complete', versions, true);
+      verify?.(entry);
     }
     ledger?.assertSourcesCurrent();
     return ledger;
@@ -242,6 +303,7 @@ export class EventLedger {
       const event = this.latestChanges.get(ref.eventId);
       if (!event || event.revision !== ref.expectedRevision) throw new Error('unknown or stale event target');
       if (requireActive && event.effect?.kind === 'cancel') throw new Error('cancelled event cannot be implicitly revived');
+      return event;
     };
     const decision = proposal.decision;
     let effect: EventEffect | null = null;
@@ -261,7 +323,9 @@ export class EventLedger {
       case 'unchanged': target(decision, false); effect = decision; break;
       case 'ambiguous': {
         if (decision.candidates.length < 2 || new Set(decision.candidates.map(e => e.eventId)).size !== decision.candidates.length || !decision.question.trim()) throw new Error('ambiguity needs distinct candidates and a question');
-        decision.candidates.forEach(ref => target(ref));
+        // Identity is still uncertain when one candidate has already been cancelled.
+        const choices = decision.candidates.map(ref => target(ref, false));
+        if (choices.every(entry => entry.effect?.kind === 'cancel')) throw new Error('all candidates are cancelled');
         if (decision.intent.kind === 'set') attributes(decision.intent.changes);
         else if (decision.intent.kind !== 'cancel') throw new Error('invalid clarification intent');
         pending = {id: `clarification-${this.revision + 1}`, candidates: decision.candidates, intent: decision.intent,
@@ -274,8 +338,30 @@ export class EventLedger {
         if (!question || !choice) throw new Error('unknown pending clarification or invalid choice');
         if (source.type !== 'user/message' || source.data.source.kind !== 'user' ||
             question.evidence.some(span => span.seq >= sourceSeq)) throw new Error('clarification needs a later user source');
-        target(choice);
-        effect = {...question.intent, ...choice};
+        // Validate the exact revision even for a no-op. A later cancellation is a stale choice.
+        const selected = target(choice, false);
+        if (decision.identityQuote !== undefined) {
+          // Only a deliberately identified name can narrow a past shared citation.
+          // Ordinary context quotes, including a shared venue, never create an alias.
+          const name = decision.identityQuote;
+          const cited = evidence.filter(s => s.seq < sourceSeq && s.quote === name);
+          if (cited.length !== 1 || !evidence.some(s => s.seq === sourceSeq && s.quote.includes(name))) {
+            throw new Error('identity needs the original name and a later user confirmation');
+          }
+          const span = cited[0]!;
+          const origin = versions.get(span.seq)!;
+          const owners = origin.owners ?? [];
+          const shared = owners.filter(o => o.spans.some(s => s.blockIndex === span.blockIndex &&
+            s.start <= span.start && s.end >= span.end && !sameSpan(s, span)));
+          if (shared.length < 2 || !shared.some(o => o.eventId === choice.eventId) ||
+              !shared.every(o => question.candidates.some(c => c.eventId === o.eventId))) {
+            throw new Error('identity must distinguish candidates in the same original');
+          }
+          versions.set(span.seq, {...origin, owners: freeze(owners.map(o =>
+            o.eventId === choice.eventId && !o.identities?.some(s => sameSpan(s, span))
+              ? {...o, identities: [...(o.identities ?? []), span]} : o))});
+        }
+        effect = selected.effect?.kind === 'cancel' ? {kind:'unchanged', ...choice} : {...question.intent, ...choice};
         evidence = [...question.evidence, ...evidence];
         resolvesPendingId = question.id;
         break;
@@ -286,6 +372,12 @@ export class EventLedger {
       effect, pending, resolvesPendingId, evidence,
       sourceVersions: [...new Set(evidence.map(s => s.seq))].map(seq => (versions.get(seq) ?? this.registeredSources.get(seq)!).version),
       candidateCompleteness});
+    if (effect) {
+      const current = versions.get(sourceSeq)!;
+      current.owners = existing
+        ? groupOwners([...this.entries.slice(existing.revision - 1), entry])
+        : freeze([{eventId: effect.eventId, spans: proposal.evidence.filter(s => s.seq === sourceSeq), links: []}]);
+    }
     for (const [seq, registered] of versions) this.registeredSources.set(seq, registered);
     this.entries.push(entry);
     if (effect && effect.kind !== 'unchanged') this.latestChanges.set(effect.eventId, entry);

@@ -13,7 +13,7 @@ export function registerToolGuidance(prompt: SystemPrompt, crossSession = false)
     text: [
       'context_search_originals 已含原话，需核对发言者、补查后续更正或取消时再用 context_read_originals。',
       '新增、修改、取消或澄清重要事项用 context_update_event，逐字引用本轮用户原话可省略 seq。',
-      '改动对象有多种可能时，先用 context_update_event 登记 ambiguous 保留全部合理候选，再中立追问。',
+      '单项不明先用 context_update_event 登记 ambiguous（沿用 ambiguities 全部候选和问题），再中立追问。用户澄清才 resolve。',
       '只记录原话明确陈述的属性，不声称已执行工具未做的提醒或外部动作。按原话核对事实视图。',
       ...(crossSession ? ['用 context_search_cross_session 只读核对其他会话已归档的事项。'] : []),
     ].join('\n'),

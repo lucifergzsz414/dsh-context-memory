@@ -48,7 +48,7 @@ export type EventDecision = EventEffect
   | { kind: 'no_event' }
   | { kind: 'insufficient_evidence'; reason: string; question: string }
   | { kind: 'ambiguous'; candidates: readonly EventTarget[]; intent: ChangeIntent; question: string }
-  | { kind: 'resolve'; pendingId: string; eventId: string };
+  | { kind: 'resolve'; pendingId: string; eventId: string; identityQuote?: string };
 export interface EventProposal { decision: EventDecision; evidence: readonly SourceSpan[] }
 export interface PendingClarification {
   id: string;

@@ -38,6 +38,30 @@ test('corrections append a chain without overwriting original claims or the DSH 
   assert.deepEqual(session.events, native);
 });
 
+test('same-source ownership is derived from exact spans without changing the stored proposals', () => {
+  const {ledger, say} = fixture();
+  const first = '🧵绣花周二', second = '装裱周三';
+  const {span} = say(first + '，' + second + '。');
+  function add(eventId: string, when: string, quotes: string[]) {
+    const evidence = quotes.map(quote => {
+      const start = span.quote.indexOf(quote);
+      return {...span, quote, start, end: start + quote.length};
+    });
+    return ledger.apply(span.seq, {decision:{kind:'create',eventId,label:'课程',attributes:{when}},evidence},
+      'complete',undefined,{allowSameSourceSeq:true});
+  }
+  const a = add('a','周二',[span.quote,first]);
+  const b = add('b','周三',[second,span.quote]);
+  const owners = ledger.sourceOwners(span.seq);
+  assert.deepEqual(owners.map(o => o.links),[[a.evidence[1]],[b.evidence[0]]]);
+  assert.ok(Object.isFrozen(owners) && Object.isFrozen(owners[0]!.links));
+  assert.deepEqual(ledger.history().map(e => e.proposal.evidence.map(s => s.quote)),
+    [[span.quote,first],[second,span.quote]]);
+  // A third decision relying on the entire passage makes the previous split unsafe.
+  add('c','未定',[span.quote]);
+  assert.ok(ledger.sourceOwners(span.seq).every(o => !o.links.length));
+});
+
 test('projected revisions keep distinct attribute order, special keys and immutable history', () => {
   const {ledger, say, create} = fixture();
   create('class', '折纸课', '周二', say('虚构：折纸课周二在东馆。').span);
@@ -222,6 +246,32 @@ test('scope, future, fabricated and empty evidence are rejected without partial 
   assert.throws(() => ledger.apply(-1, base), /existing dialogue/);
 });
 
+test('a cancelled alternative can identify the subject but cannot take a mutation', () => {
+  const {ledger,say,create} = fixture();
+  const both = say('雨燕展台周三，白鹭展台周四。').span;
+  create('a','展台','周三',both);
+  ledger.apply(both.seq,{decision:{kind:'create',eventId:'b',label:'展台',attributes:{when:'周四'}},
+    evidence:[both]},'complete',undefined,{allowSameSourceSeq:true});
+  const apply = (text: string, decision: EventProposal['decision']) => {
+    const {span} = say(text);
+    return ledger.apply(span.seq,{decision,evidence:[span]});
+  };
+  apply('第一场不去了。',{kind:'cancel',eventId:'a',expectedRevision:1});
+  const before = ledger.factView().facts;
+  const candidates = [{eventId:'a',expectedRevision:3},{eventId:'b',expectedRevision:2}];
+  const request = {kind:'ambiguous' as const,candidates,intent:{kind:'set' as const,changes:{when:'周一'}},question:'原来哪一场？'};
+  const waiting = apply('那场改周一。',request);
+  assert.deepEqual(waiting.pending!.candidates,candidates);
+  const result = apply('原定周三的那一场。',{kind:'resolve',pendingId:waiting.pending!.id,eventId:'a'});
+  assert.equal(result.effect?.kind,'unchanged');
+  assert.deepEqual(ledger.pending(),[]);
+  assert.deepEqual(ledger.factView().facts,before);
+  assert.throws(() => apply('复活。',{kind:'set',eventId:'a',expectedRevision:3,changes:{when:'周一'}}),/cancelled/);
+  apply('第二场也取消。',{kind:'cancel',eventId:'b',expectedRevision:2});
+  assert.throws(() => apply('那场改周一。',request),/stale/);
+  assert.throws(() => apply('那场改周一。',{...request,candidates:[candidates[0]!,{eventId:'b',expectedRevision:6}]}),/cancelled/);
+});
+
 test('stale event revisions and pending clarification changes do not overwrite newer claims', () => {
   const {ledger, say, create} = fixture();
   create('bird', '观鸟', '周四', say('虚构：观鸟约在周四。').span);
@@ -273,7 +323,7 @@ test('incomplete or missing retrieval candidates cause more lookup, not guessed 
   assert.equal(ledger.revision, 1);
 });
 
-test('full preset pipeline preserves correction, asks before cancellation, then changes only the confirmed event', async () => {
+test('a completed page marked partial still asks before cancellation and changes only the confirmed event', async () => {
   const {session, ledger, say} = fixture('fictional-preset-event-flow');
   const text = ['虚构：拼布课周二，在东馆。', '虚构：木工课周三，在西馆。',
     '拼布课改成周五，地点不变。', '那个不去了。', '我说的是木工课，拼布课继续。', '拼布课其他安排保持不变。'];
@@ -292,7 +342,9 @@ test('full preset pipeline preserves correction, asks before cancellation, then 
   const ports: SemanticPorts = {
     retrieval: {async retrieve(request) {
       retrievalCalls++;
-      return {snapshot: request.snapshot, targets: request.availableEvents.map(e => ({eventId: e.eventId, expectedRevision: e.revision})), hasMore: false};
+      const targets = request.availableEvents.map(e => ({eventId: e.eventId, expectedRevision: e.revision}));
+      return {snapshot: request.snapshot, targets, hasMore: false,
+        ...(request.source.seq === 3 ? {completeness: 'partial'} : {})};
     }},
     interpretation: {async interpret(request) {
       interpretationCalls++;
@@ -304,6 +356,7 @@ test('full preset pipeline preserves correction, asks before cancellation, then 
     const result = await processEventMessage(ledger, seq, ports);
     if (seq === 3) {
       assert.equal(result.kind, 'needs_clarification');
+      assert.deepEqual(ledger.pending()[0]!.candidates.map(c => c.eventId), ['quilt', 'wood']);
       assert.deepEqual(ledger.currentEvents().map(e => e.status), ['active', 'active']);
     }
   }

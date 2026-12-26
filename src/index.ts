@@ -6,7 +6,7 @@ import { searchHistory } from './search.ts';
 import { eventAt, isDialogue, type DialogueEvent } from './originals.ts';
 import { reviewOriginals } from './review.ts';
 import type { FactView, LedgerEntry } from './memory-contracts.ts';
-import { createSessionLedger, eventEntryKind, eventUpdateToolName, failedToolResult, updateCall, type SessionLedger } from './session-ledger.ts';
+import { createSessionLedger, eventUpdateToolName, failedToolResult, recoveryEntry, updateCall, type SessionLedger } from './session-ledger.ts';
 import { CrossSessionArchive } from './cross-session-archive.ts';
 import { registerPluginTools, type PluginToolRuntime } from './plugin-tools.ts';
 import { registerFactContext, registerToolGuidance } from './plugin-prompt.ts';
@@ -130,9 +130,9 @@ function archiveOnSuccess(ctx: Context, ledgers: SessionLedger, archive: CrossSe
     calls.delete(id);
     if (failedToolResult(event.data)) return;
     const call = updateCall(session, event);
-    if (!call || entry.sourceSeq >= call.seq ||
-        !isDeepStrictEqual(event.data.meta, {kind: eventEntryKind, sourceSeq: entry.sourceSeq, proposal: entry.proposal})) return;
-    archive.record(ledgers.getLedger(session), entry);
+    if (!call || entry.sourceSeq >= call.seq) return;
+    const ledger = ledgers.getLedger(session);
+    if (isDeepStrictEqual(event.data.meta, recoveryEntry(ledger, entry))) archive.record(ledger, entry);
   });
   return (session: Session, entry: LedgerEntry, callId?: string) => {
     const last = eventAt(session, session.seq - 1);
