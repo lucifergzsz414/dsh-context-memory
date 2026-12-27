@@ -1,6 +1,6 @@
 # @lucifergzsz/dsh-context-memory
 
-**插件 `0.1.0-rc.4` · 发布候选**　支持 DSH `0.3.0-rc.4`，继续兼容 `0.2.2-rc.5`。下方提供本地安装方法。
+**插件 `0.1.0-rc.4` · 发布候选**　支持 DSH `0.3.0-rc.4` 和 `0.2.2-rc.5`。可[从 npm 或本地包安装](#安装插件)。
 
 A native DeepSeek Harness (DSH) plugin for long conversations. It tracks event changes with exact quotes and retrieves the original messages.
 Its event ledger can be rebuilt from the saved session after context compression or a restart. Optional local archives support read-only searches across sessions.
@@ -29,15 +29,27 @@ DSH 原生长对话事件记忆与原话回查插件。用户改期时，模型�
 | `0.3.0-rc.4` | `^24.22.3 \|\| >=26.13.1` | 使用插件 `0.1.0-rc.4`。宿主会跳过旧插件 `0.1.0-rc.3`。 |
 | `0.2.2-rc.5` | `>=24.9.0` | 支持插件 `0.1.0-rc.4` 和 `0.1.0-rc.3`。 |
 
-`@deepseek-ai/dsh-session` 和 `@deepseek-ai/dsh-commands` 的 peer 声明仅新增精确版本 `0.3.0-rc.4`，无需设置版本豁免。首次试用可[从源码建立独立试用 profile](#从源码建立独立试用-profile)。
+### 安装插件
 
-升级前请保留完整的原生会话日志、已启用的归档和原插件包。在目标 profile 目录内安装本地候选包，将示例路径换为实际文件路径。
+首次试用建议使用独立 profile，也可[从源码建立试用 profile](#从源码建立独立试用-profile)。升级前请备份完整的原生会话日志、已启用的归档和原插件包。
+
+在目标 DSH profile 的 `package.json` 所在目录运行以下命令，安装 npm 的 `rc` 预发标签所指向的版本。
 
 ```sh
-npm install ./lucifergzsz-dsh-context-memory-0.1.0-rc.4.tgz
+npm install @lucifergzsz/dsh-context-memory@rc --omit=peer
 ```
 
-将 `@lucifergzsz/dsh-context-memory` 追加到该 profile 的 `package.json` 中的 `dsh.profile.bundles`。已有 bundle 继续保留。使用 Web 界面的 profile 示例：
+若要固定安装 `0.1.0-rc.4`，可改用 [GitHub 预发布页](https://github.com/lucifergzsz414/dsh-context-memory/releases/tag/v0.1.0-rc.4)的 `.tgz` 文件。将下方路径换成下载位置。
+
+```sh
+npm install ./lucifergzsz-dsh-context-memory-0.1.0-rc.4.tgz --omit=peer
+```
+
+**两版宿主都建议保留 `--omit=peer`。** DSH 自带会话和命令服务。省略此选项时，npm 可能在 profile 中另装新版 `dsh-session` 和 `dsh-commands`，导致 DSH `0.2.2-rc.5` 禁用这些服务并启动失败。重新安装依赖时也要带上该选项，例如 `npm ci --omit=peer`。该选项作用于整个 profile，若已有其他插件，请先核对它们的依赖。
+
+### 配置并验证
+
+将 `@lucifergzsz/dsh-context-memory` 追加到该 profile 的 `package.json` 中的 `dsh.profile.bundles`。保留已有的依赖和 bundle。使用 Web 界面的 profile 可参考以下配置。
 
 ```json
 {
@@ -56,7 +68,11 @@ npm install ./lucifergzsz-dsh-context-memory-0.1.0-rc.4.tgz
   config: {}
 ```
 
-在 DSH `0.1.1-rc.2`，空配置让工具服务采用原生模式。`0.2.2-rc.5` 和 `0.3.0-rc.4` 的基础 bundle 已提供原生工具服务。账本重建依赖 DSH 为 `context_update_event` 保存的具名工具调用和成功回执。Code Mode 内嵌调用不支持写账本。重启该 profile 后，输入 `/context-events` 可查看当前会话账本和待澄清项。
+重启该 profile，在会话中输入 `/context-events`。空账本的 `factView.ledgerRevision` 应为 `0`，`factView.facts` 和 `pending` 都为空数组。
+
+若旧宿主启动时报 `tool-executor-native` 或 `agent-loop` 未激活，并提示会话或命令组件版本不兼容，请在独立 profile 中按上面的命令重新安装，无需设置版本豁免。
+
+在 DSH `0.1.1-rc.2`，空配置让工具服务采用原生模式。`0.2.2-rc.5` 和 `0.3.0-rc.4` 的基础 bundle 已提供原生工具服务。账本重建依赖 DSH 为 `context_update_event` 保存的具名工具调用和成功回执。Code Mode 内嵌调用不支持写账本。
 
 ### 可选的跨会话归档
 
