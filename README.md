@@ -1,6 +1,6 @@
 # @lucifergzsz/dsh-context-memory
 
-**插件 `0.1.0-rc.4` · 发布候选**　支持 DSH `0.3.0-rc.4` 和 `0.2.2-rc.5`。可[从 npm 或本地包安装](#安装插件)。
+**插件 `0.1.0-rc.5` · 发布候选**　支持 DSH `0.3.0-rc.4` 和 `0.2.2-rc.5`。可[从 npm 或本地包安装](#安装插件)。
 
 A native DeepSeek Harness (DSH) plugin for long conversations. It tracks event changes with exact quotes and retrieves the original messages.
 Its event ledger can be rebuilt from the saved session after context compression or a restart. Optional local archives support read-only searches across sessions.
@@ -13,7 +13,13 @@ DSH 原生长对话事件记忆与原话回查插件。用户改期时，模型�
 
 `context_update_event` 写入对话历史的文字回执只列本次涉及的事项和全部待澄清项。有歧义时会列出所有候选。若有其他事项，`otherEventCount` 表示本次未列出的数量。程序收到的结构化结果仍包含完整事项列表，恢复账本所用的原生回执元数据保持不变。
 
-## rc.4 的变化
+## rc.5 的变化
+
+在独立 profile 中，普通 `npm install` 只安装插件本身。会话、命令和 Cordis 由 DSH 提供，避免 npm 自动安装的新版组件让旧宿主启动失败。两版宿主继续按原有版本范围检查兼容性。
+
+从插件 rc.4 升级时，无需迁移会话或归档。记忆工具、原话证据和账本格式保持不变。
+
+### 从 rc.3 升级时还会获得的改进
 
 - **同一句里有多件事。** 回查“北楼周三，南楼周五”时，插件按各自的逐字引文区分两场活动，保留整段原话供复核。两场共用的说明仍可共同引用。
 - **同名事项需要澄清。** 若证据无法区分“那一场”，搜索结果会标出可供追问的候选。用户澄清后只更新所选事项。确认已取消的一场会关闭追问，保留取消状态。
@@ -22,30 +28,30 @@ DSH 原生长对话事件记忆与原话回查插件。用户改期时，模型�
 
 ## 在 DSH 中启用
 
-插件需要 Node.js 24 或更新版本，同时须满足宿主的版本要求。请先核对 DSH 版本，尤其是使用本地预发包时。
+插件需要 Node.js 24 或更新版本，同时须满足宿主的版本要求。可运行 `dsh --version` 和 `node --version` 核对。
 
 | DSH 版本 | 宿主要求的 Node.js 版本 | 插件选择 |
 | --- | --- | --- |
-| `0.3.0-rc.4` | `^24.22.3 \|\| >=26.13.1` | 使用插件 `0.1.0-rc.4`。宿主会跳过旧插件 `0.1.0-rc.3`。 |
-| `0.2.2-rc.5` | `>=24.9.0` | 支持插件 `0.1.0-rc.4` 和 `0.1.0-rc.3`。 |
+| `0.3.0-rc.4` | `^24.22.3 \|\| >=26.13.1` | 推荐插件 `0.1.0-rc.5`。宿主会跳过旧插件 `0.1.0-rc.3`。 |
+| `0.2.2-rc.5` | `>=24.9.0` | 推荐插件 `0.1.0-rc.5`，可避免安装时引入新版宿主组件。 |
 
 ### 安装插件
 
 首次试用建议使用独立 profile，也可[从源码建立试用 profile](#从源码建立独立试用-profile)。升级前请备份完整的原生会话日志、已启用的归档和原插件包。
 
-在目标 DSH profile 的 `package.json` 所在目录运行以下命令，安装 npm 的 `rc` 预发标签所指向的版本。
+在目标 DSH profile 的 `package.json` 所在目录选择一种安装方式。**本地验收 rc.5** 时，使用候选包并将路径换成实际文件位置。
 
 ```sh
-npm install @lucifergzsz/dsh-context-memory@rc --omit=peer
+npm install ./lucifergzsz-dsh-context-memory-0.1.0-rc.5.tgz
 ```
 
-若要固定安装 `0.1.0-rc.4`，可改用 [GitHub 预发布页](https://github.com/lucifergzsz414/dsh-context-memory/releases/tag/v0.1.0-rc.4)的 `.tgz` 文件。将下方路径换成下载位置。
+**从 npm 安装** 时，`@rc` 指向当前预发版本。先用 `npm view @lucifergzsz/dsh-context-memory@rc version` 确认标签已指向 `0.1.0-rc.5`。如果仍指向 rc.4，请使用上面的本地候选包。
 
 ```sh
-npm install ./lucifergzsz-dsh-context-memory-0.1.0-rc.4.tgz --omit=peer
+npm install @lucifergzsz/dsh-context-memory@rc
 ```
 
-**两版宿主都建议保留 `--omit=peer`。** DSH 自带会话和命令服务。省略此选项时，npm 可能在 profile 中另装新版 `dsh-session` 和 `dsh-commands`，导致 DSH `0.2.2-rc.5` 禁用这些服务并启动失败。重新安装依赖时也要带上该选项，例如 `npm ci --omit=peer`。该选项作用于整个 profile，若已有其他插件，请先核对它们的依赖。
+已有锁文件的独立 profile 可直接用 `npm ci` 重装依赖。若从本地文件安装，请保留锁文件所引用的 `.tgz`。
 
 ### 配置并验证
 
@@ -70,7 +76,7 @@ npm install ./lucifergzsz-dsh-context-memory-0.1.0-rc.4.tgz --omit=peer
 
 重启该 profile，在会话中输入 `/context-events`。空账本的 `factView.ledgerRevision` 应为 `0`，`factView.facts` 和 `pending` 都为空数组。
 
-若旧宿主启动时报 `tool-executor-native` 或 `agent-loop` 未激活，并提示会话或命令组件版本不兼容，请在独立 profile 中按上面的命令重新安装，无需设置版本豁免。
+若旧宿主仍提示会话或命令组件版本不兼容，可运行 `npm ls @deepseek-ai/dsh-session @deepseek-ai/dsh-commands` 检查其他插件是否也安装了这些组件。先在独立 profile 复核，保留宿主的版本检查。
 
 在 DSH `0.1.1-rc.2`，空配置让工具服务采用原生模式。`0.2.2-rc.5` 和 `0.3.0-rc.4` 的基础 bundle 已提供原生工具服务。账本重建依赖 DSH 为 `context_update_event` 保存的具名工具调用和成功回执。Code Mode 内嵌调用不支持写账本。
 
@@ -158,7 +164,9 @@ dsh --profile context-memory-trial
 
 ## 兼容性与验证范围
 
-插件 `0.1.0-rc.4` 在 Windows x64、Node.js `24.22.3` 下，使用 DSH `0.3.0-rc.4` 和 `0.2.2-rc.5` 的真实 CLI 离线验证。五组虚构会话覆盖正常迁移、中断后补齐一次或两次轮次结束事件、相邻同文消息和显式指定来源。两版均能在 V3 → V4 重编号后恢复澄清与取消后的事实，按新序号核对原话。
+插件 `0.1.0-rc.5` 的离线验收使用 Windows x64、Node.js `24.22.3`、npm `11.19.1` 和 DSH `0.3.0-rc.4`、`0.2.2-rc.5` 的真实 CLI。在新建 profile 中安装本地包，调用三个原生工具，写入事项后执行 `npm ci`。重启后修改事项，再次重启核对当前事实和两次发言的原话。
+
+五组虚构会话覆盖正常迁移、中断后补齐一次或两次轮次结束事件、相邻同文消息和显式指定来源。两版均能在 V3 → V4 重编号后恢复澄清与取消后的事实，按新序号核对原话。
 
 在 `0.3.0-rc.4` 中，另逐轮核对待澄清项，并通过原生工具逐组回读、搜索和更新事项。测试程序用官方编码器将追加后的 V4 日志写入独立文件，再由新 CLI 进程恢复。此次验证使用隔离 profile，未对现有用户会话执行原地升级。
 

@@ -5,7 +5,15 @@ import Commands from '@deepseek-ai/dsh-commands';
 import Sessions, { Session, SessionId } from '@deepseek-ai/dsh-session';
 // Self-reference resolves the package export (dist), never the TypeScript source.
 import * as plugin from '@lucifergzsz/dsh-context-memory';
+import manifest from '@lucifergzsz/dsh-context-memory/package.json' with { type: 'json' };
 import { AdapterResponseError, EventLedger, parseCandidateResponse, parseEventResponse, processEventMessage } from '@lucifergzsz/dsh-context-memory/events';
+
+test('host peers keep their compatibility ranges without npm installing them into the profile', () => {
+  for (const name of ['@deepseek-ai/cordis', '@deepseek-ai/dsh-session', '@deepseek-ai/dsh-commands']) {
+    assert.ok(manifest.peerDependencies[name], name);
+    assert.equal(manifest.peerDependenciesMeta?.[name]?.optional, true, name);
+  }
+});
 
 test('built package mounts and returns an exact fictional source through the command runtime', async (t) => {
   const ctx = new Context();
